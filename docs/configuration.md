@@ -72,10 +72,11 @@ logLevel: info            # debug | info | warn | error
 | `database.path` | `PAYBOX_DATABASE` | `./data/paybox.db` | Relative to the working directory; the directory is created if missing. `:memory:` keeps nothing between starts. |
 | `seed` | `PAYBOX_SEED` | `paybox` | Any string. Seeds every id, generated reference, local credential, and webhook retry jitter. Local credentials are the same on every start. Ids continue across a restart on a database file rather than repeat: each start after the first mints from a stream of its own ([time.md](time.md#two-modes)). |
 | `freezeClock` | `PAYBOX_FREEZE_CLOCK` | `false` | Start frozen. `paybox time unfreeze` resumes at runtime. |
-| `startAt` | `PAYBOX_START_AT` | wall-clock now | ISO-8601 instant. Works frozen or flowing; flowing time simply starts from here. Used on a fresh database, or when it differs from the last start; otherwise a restart resumes the recorded clock ([time.md](time.md)). |
+| `startAt` | `PAYBOX_START_AT` | wall-clock now | ISO-8601 instant, or a preset name: `month-end`, `leap-day`, `year-end`, `dst-london`, `dst-new-york`, `lagos-midnight` ([time.md](time.md#starting-at-a-boundary)). Works frozen or flowing; flowing time simply starts from here. Used on a fresh database, or when it differs from the last start; otherwise a restart resumes the recorded clock ([time.md](time.md)). |
 | `webhooks.retry.enabled` | `PAYBOX_WEBHOOK_RETRY` | `true` | `false` means one attempt per delivery, then `exhausted`. |
 | `webhooks.retry.maxAttempts` | `PAYBOX_WEBHOOK_MAX_ATTEMPTS` | `5` | Ignored when `schedule` is `paystack`. |
 | `webhooks.retry.schedule` | `PAYBOX_WEBHOOK_SCHEDULE` | `exponential` | `exponential`: 1 s doubling to a 1 h cap, with jitter in [½, 1]× — five attempts finish inside ~15 s of virtual time. `paystack`: ten attempts an hour apart, Paystack's documented test-mode ladder. |
+| `http.virtualDate` | `PAYBOX_VIRTUAL_DATE` | `false` | Stamp the HTTP `Date` header with virtual time instead of the wall clock. `x-paybox-now` always carries virtual time either way ([time.md](time.md#your-apps-clock)). |
 | `webhooks.timeoutMs` | `PAYBOX_WEBHOOK_TIMEOUT_MS` | `10000` | Real milliseconds. A slow endpoint is recorded as a timed-out attempt. |
 | `providers.<id>.enabled` | — | `true` | File only. `false` unregisters that adapter's routes entirely. `flutterwave` covers v3 and v4 together. |
 | `security.allowAnyKey` | `PAYBOX_ALLOW_ANY_KEY` | `false` | Relaxes the *test-key format* check so a key-rotation flow can be exercised. `sk_live_*`, `FLWSECK-*`, JWT-shaped Wise tokens and the rest are still refused with 403. |
@@ -103,6 +104,7 @@ Two variables are not config keys:
 | `-d, --database <path>` | `PAYBOX_DATABASE` |
 | `--seed <seed>` | `PAYBOX_SEED` |
 | `--freeze` | `PAYBOX_FREEZE_CLOCK=1` |
+| `--start-at <instant>` | `PAYBOX_START_AT` (an ISO instant or a preset name) |
 
 Everything else is file or environment only.
 

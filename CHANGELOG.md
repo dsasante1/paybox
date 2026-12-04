@@ -5,6 +5,43 @@ What each published version of `paybox-emulator` (npm) and `dsasante1/paybox`
 merging to `main` publishes nothing, and everything under **Unreleased** goes
 out with the next tag — see [docs/releasing.md](docs/releasing.md).
 
+## Unreleased
+
+- **Your app's clock** ([time.md](docs/time.md#your-apps-clock)). Most flaky
+  payment tests come from time, not the provider: the app reads the wall
+  clock while paybox's is frozen or advanced. paybox now helps keep the two
+  together.
+  - **`x-paybox-now`** on every provider API response and every webhook
+    attempt: the virtual instant of that response or attempt. A retry carries
+    its own instant. The header is computed per attempt and never stored, and
+    CORS exposes it to browser apps.
+  - **`paybox-emulator/testing`**, a new dependency-free entry point.
+    `connectClock(url)` follows the emulator's clock over the event stream,
+    and `clock.advance('2h')` returns only once paybox has run every due job
+    and the local clock has moved too. Pass `{ timers: vi }` (or `jest`, or
+    a Sinon clock) to move fake timers with it, for apps that call
+    `Date.now()` directly. Also `nowFromHeaders(headers)` and `getTime(url)`.
+  - **`PAYBOX_VIRTUAL_DATE=1`** (`http.virtualDate`) stamps the HTTP `Date`
+    header with virtual time. Off by default.
+- **Signature-skew chaos** ([time.md](docs/time.md#testing-your-verifiers-tolerance)).
+  `paybox webhook chaos --signature-skew -6m` (or `signatureSkew` on
+  `POST /api/webhooks/chaos`) dates every timestamped signature that far from
+  the attempt, for Stripe, WeWire, Bachs and Quid Payments. This tests that a
+  verifier both enforces its tolerance and accepts a signature inside it.
+- **A hint when a refusal is really a clock problem.** A timestamped signature
+  refused with a 400, 401 or 403 while the clock is frozen, more than a minute
+  off the wall clock, or skewed by chaos now records why in the delivery's
+  `errorMessage`. `paybox webhook list` prints the hint under its table.
+- **Start-at presets** ([time.md](docs/time.md#starting-at-a-boundary)).
+  `PAYBOX_START_AT` and the new `paybox start --start-at` accept
+  `month-end`, `leap-day`, `year-end`, `dst-london`, `dst-new-york` and
+  `lagos-midnight`. Each is a fixed instant just before its boundary.
+- `docs/time.md` now lists all four providers that re-sign per attempt. It
+  used to name only Stripe and WeWire.
+- `npm run smoke:package` reads `npm pack --json` output from npm 12 as well
+  as earlier versions, and now imports `paybox-emulator/testing` from the
+  installed tarball.
+
 ## 0.5.0 — 2026-10-11
 
 - **Bachs: Connect, part three**

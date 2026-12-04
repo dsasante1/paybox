@@ -173,10 +173,22 @@ again.
 time. `paybox status` and `GET /api/time` show the current instant and the
 offset from the wall clock.
 
-**A Stripe or WeWire signature is rejected as too old.** Both carry the
-*virtual* timestamp; your verifier compares with the wall clock. Pass a
-tolerance, feed it the emulator's `now`, or keep the clock flowing for those
-providers. [time.md](time.md#signatures-that-carry-a-timestamp).
+**A Stripe, WeWire, Bachs or Quid Payments signature is rejected as too
+old, or a 401 looks like a wrong secret.** All four carry the *virtual*
+timestamp; your verifier compares it with the wall clock. The delivery's
+error message, and `paybox webhook list`, say so with a hint when the clock is
+frozen or advanced. Feed your verifier the `x-paybox-now` header or a
+`connectClock` clock from `paybox-emulator/testing`
+([time.md](time.md#your-apps-clock)). If webhook chaos has a
+`signatureSkew` set, a refusal is the expected answer: `paybox webhook chaos
+--signature-skew off`.
+
+**My tests are flaky around expiry, renewals or "today".** Usually the app's
+clock and the emulator's disagree, not the provider. Put the app on the
+emulator's clock ([time.md](time.md#your-apps-clock)), and start at a
+boundary on purpose with a preset (`--start-at month-end`,
+[time.md](time.md#starting-at-a-boundary)) so the bug shows up every run
+rather than one day a month.
 
 **`paybox network latency` seems to ignore `time advance`.** Correct: latency
 is real milliseconds, because its purpose is to let a webhook race a real

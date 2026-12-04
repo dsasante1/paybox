@@ -279,6 +279,13 @@ export function buildOpenApiDocument(context: PayboxContext): Record<string, unk
                     duplicate: { type: 'boolean' },
                     outOfOrder: { type: 'boolean' },
                     latencyMs: { type: 'integer' },
+                    signatureSkew: {
+                      type: ['string', 'null'],
+                      description:
+                        'Date timestamped signatures (Stripe, WeWire, Bachs, Quid Payments) away from ' +
+                        'the attempt: a signed duration such as "-6m" or "2m". null clears it.',
+                    },
+                    signatureSkewMs: { type: ['integer', 'null'] },
                   },
                 },
               },

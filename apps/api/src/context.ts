@@ -297,6 +297,7 @@ export async function buildContext(options: BuildContextOptions): Promise<Paybox
   const dispatcher = new WebhookDispatcher({
     storage,
     clock,
+    clockState: () => clock.state(),
     ids,
     random,
     baseUrl,

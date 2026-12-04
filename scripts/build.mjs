@@ -19,10 +19,11 @@
 // surface only as a crash on the developer's machine after `npx`.
 
 import { build } from 'esbuild';
-import { copyFileSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { copyFileSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { isBuiltin } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const packageDir = path.join(root, 'apps', 'paybox');
@@ -90,6 +91,59 @@ if (missing.length > 0 || unused.length > 0) {
   );
   process.exit(1);
 }
+
+// The second entry point: `paybox-emulator/testing`, the helpers that keep an
+// app under test on the emulator's clock. It is a client of the HTTP API and
+// imports nothing, so it is bundled on its own rather than pulled into the
+// CLI -- a test file importing it should not load Fastify and nine adapters.
+const testingEntry = path.join(root, 'packages', 'testing', 'src', 'index.ts');
+const testingOut = path.join(packageDir, 'dist', 'testing.js');
+const testingExternals = new Set();
+await build({
+  entryPoints: [testingEntry],
+  outfile: testingOut,
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  plugins: [
+    {
+      name: 'no-imports',
+      setup(pluginBuild) {
+        pluginBuild.onResolve({ filter: /^[^./]/ }, (args) => {
+          if (args.kind === 'entry-point') return null;
+          testingExternals.add(args.path);
+          return { path: args.path, external: true };
+        });
+      },
+    },
+  ],
+  legalComments: 'none',
+  logLevel: 'warning',
+});
+if (testingExternals.size > 0) {
+  console.error(
+    `build: paybox-emulator/testing must import nothing, but imports ${[...testingExternals].join(', ')}`,
+  );
+  process.exit(1);
+}
+
+// Its types, from the same source. `transpileDeclaration` works file by file,
+// which is all a dependency-free module needs, and fails loudly on an export
+// whose type it cannot state without inference.
+const testingSource = readFileSync(testingEntry, 'utf8');
+const declaration = ts.transpileDeclaration(testingSource, {
+  fileName: testingEntry,
+  reportDiagnostics: true,
+  compilerOptions: { target: ts.ScriptTarget.ES2023, module: ts.ModuleKind.NodeNext },
+});
+if (declaration.diagnostics?.length) {
+  for (const d of declaration.diagnostics) {
+    console.error(`build: testing.d.ts: ${ts.flattenDiagnosticMessageText(d.messageText, '\n')}`);
+  }
+  process.exit(1);
+}
+writeFileSync(path.join(packageDir, 'dist', 'testing.d.ts'), declaration.outputText);
 
 // npm only ships a LICENSE it finds inside the package directory.
 mkdirSync(path.dirname(outfile), { recursive: true });
