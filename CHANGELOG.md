@@ -41,6 +41,10 @@ out with the next tag — see [docs/releasing.md](docs/releasing.md).
 - `npm run smoke:package` reads `npm pack --json` output from npm 12 as well
   as earlier versions, and now imports `paybox-emulator/testing` from the
   installed tarball.
+- **Security:** dependencies with known advisories updated: undici 8.14.1
+  (four critical, including CVE-2026-109383; undici sends every webhook),
+  fastify 5.12.8, @fastify/multipart 10.1.9 and fast-uri, plus express 5.3.0
+  in `examples/express-paystack`.
 
 ## 0.5.0 — 2026-10-11
 
