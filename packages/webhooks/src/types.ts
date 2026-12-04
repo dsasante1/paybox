@@ -275,6 +275,17 @@ export interface WebhookChaos {
   duplicate?: boolean;
   /** Deliver a burst in reverse order (spec §41 out-of-order). */
   outOfOrder?: boolean;
+  /**
+   * Date timestamp-covering signatures this many milliseconds away from the
+   * attempt: negative is stale, positive is from the future.
+   *
+   * Applies only to providers whose signature covers a timestamp (Stripe,
+   * WeWire, Bachs, Quid Payments -- `resignsPerAttempt`); a body-only
+   * signature has nothing to skew. `-6m` against a five-minute tolerance is
+   * the failure a verifier must reject; `-4m` is one it must accept. Both are
+   * otherwise only reachable by waiting, or by chance on a slow CI runner.
+   */
+  signatureSkewMs?: number;
 }
 
 export interface RetryPolicy {

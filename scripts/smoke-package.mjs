@@ -37,13 +37,15 @@ const step = (label) => console.log(`smoke: ${label}`);
 
 try {
   step('packing apps/paybox');
-  const [packed] = JSON.parse(
+  // npm <= 11 prints an array of packed packages; npm 12 an object keyed by name.
+  const packOutput = JSON.parse(
     execFileSync('npm', ['pack', '-w', 'apps/paybox', '--pack-destination', work, '--json'], {
       cwd: root,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'inherit'],
     }),
   );
+  const packed = Array.isArray(packOutput) ? packOutput[0] : Object.values(packOutput)[0];
   const tarball = path.join(work, packed.filename);
 
   step(`installing ${packed.filename} into an empty project`);
@@ -96,6 +98,31 @@ try {
 
     step('paybox status against the running server');
     execFileSync(bin, ['status', '--url', url], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
+
+    // The second entry point resolves through the package's `exports` map,
+    // which only an installed copy exercises: a typo there passes every
+    // in-repo test and fails the first user who imports it.
+    step('import paybox-emulator/testing and follow the clock');
+    writeFileSync(
+      path.join(work, 'clock-probe.mjs'),
+      [
+        "import { connectClock, nowFromHeaders } from 'paybox-emulator/testing';",
+        'const url = process.argv[2];',
+        'const clock = await connectClock(url);',
+        'await clock.freeze();',
+        'const before = clock.now();',
+        "const after = (await clock.advance('2h')).now;",
+        "if (after - before !== 7_200_000) throw new Error(`advance moved ${after - before}ms`);",
+        "if (clock.now() !== after) throw new Error('the clock did not apply its own advance');",
+        "const header = nowFromHeaders((await fetch(url + '/api/health')).headers);",
+        "if (header !== after) throw new Error(`x-paybox-now is ${header}, the clock says ${after}`);",
+        'clock.close();',
+      ].join('\n'),
+    );
+    execFileSync(process.execPath, [path.join(work, 'clock-probe.mjs'), url], {
+      cwd: work,
+      stdio: ['ignore', 'inherit', 'inherit'],
+    });
   } finally {
     server.kill('SIGTERM');
     await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, 5_000))]);

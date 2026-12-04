@@ -58,6 +58,10 @@ program
   .option('-d, --database <path>', 'SQLite file, or :memory:')
   .option('--freeze', 'start with the clock frozen (deterministic runs)', false)
   .option('--seed <seed>', 'PRNG seed — identical seeds produce identical ids')
+  .option(
+    '--start-at <instant>',
+    'starting virtual instant: ISO 8601, or a preset (month-end, leap-day, year-end, dst-london, dst-new-york, lagos-midnight)',
+  )
   .action(async (options: Record<string, string | boolean>) => {
     // Imported lazily so the rest of the CLI does not pay for loading the
     // server, its database driver and every provider adapter.
@@ -70,6 +74,7 @@ program
     if (options.database) process.env.PAYBOX_DATABASE = String(options.database);
     if (options.seed) process.env.PAYBOX_SEED = String(options.seed);
     if (options.freeze) process.env.PAYBOX_FREEZE_CLOCK = '1';
+    if (options.startAt) process.env.PAYBOX_START_AT = String(options.startAt);
 
     const { config, warnings, sourcePath } = loadConfig();
     const context = await buildContext({ config });
@@ -651,7 +656,7 @@ webhook
               w.durationMs === null ? '—' : `${w.durationMs}ms`,
               shortTime(w.nextRetryAt),
             ]),
-          ),
+          ) + deliveryHints(items),
     );
   });
 
@@ -696,10 +701,14 @@ webhook
 
 webhook
   .command('chaos')
-  .description('Configure duplicate and out-of-order delivery')
+  .description('Configure duplicate, out-of-order and skewed-signature delivery')
   .option('--duplicate <bool>', 'deliver every webhook twice')
   .option('--out-of-order <bool>', 'randomise delivery order within a window')
   .option('--failure-rate <rate>', 'fraction of deliveries that fail, 0..1')
+  .option(
+    '--signature-skew <duration>',
+    'date timestamped signatures (Stripe, WeWire, Bachs, Quid) away from the attempt, e.g. -6m or 2m; "off" clears',
+  )
   .option('--reset', 'turn every chaos setting off', false)
   .action(async (options: Record<string, string | boolean>) => {
     if (options.reset) {
@@ -711,6 +720,9 @@ webhook
     if (options.duplicate !== undefined) body.duplicate = options.duplicate === 'true';
     if (options.outOfOrder !== undefined) body.outOfOrder = options.outOfOrder === 'true';
     if (options.failureRate !== undefined) body.failureRate = Number(options.failureRate);
+    if (options.signatureSkew !== undefined) {
+      body.signatureSkew = options.signatureSkew === 'off' ? null : options.signatureSkew;
+    }
     output(await client().post('/api/webhooks/chaos', body), () => `${pc.green('✓')} Applied.`);
   });
 
@@ -1137,4 +1149,20 @@ interface ProviderInfo {
   enabled: boolean;
   basePath: string;
   status: string;
+}
+
+/**
+ * The hints the dispatcher attached to refused deliveries, once each.
+ *
+ * The table has no room for error messages, and the one that matters most --
+ * a timestamped signature refused under a frozen or advanced clock -- is
+ * exactly the one that otherwise reads as "your secret is wrong".
+ */
+function deliveryHints(items: WebhookDelivery[]): string {
+  const hints = new Set<string>();
+  for (const w of items) {
+    const at = w.errorMessage?.indexOf('Hint: ') ?? -1;
+    if (at >= 0) hints.add(w.errorMessage!.slice(at));
+  }
+  return [...hints].map((hint) => `\n${pc.yellow('⚠')} ${hint}`).join('');
 }

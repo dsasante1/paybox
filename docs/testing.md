@@ -112,6 +112,31 @@ Points worth noticing:
 - The signature is checked over the raw bytes the receiver got, which is the
   check that catches a framework re-serialising the body.
 
+### Keeping your app on the emulator's clock
+
+When the app runs inside the test process, follow the emulator's clock rather
+than the wall clock, and advance through it so both move together:
+
+```ts
+import { connectClock } from 'paybox-emulator/testing';
+
+let clock: Awaited<ReturnType<typeof connectClock>>;
+beforeAll(async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });                 // only if the app calls Date.now()
+  clock = await connectClock(BASE, { timers: vi });
+});
+afterAll(() => clock.close());
+
+test('a pending mobile-money charge settles three seconds later', async () => {
+  // … create the charge through your app …
+  await clock.advance('3s');   // paybox ran the outcome job, and Date.now() moved with it
+  // … assert on what your app recorded, with timestamps you can state exactly …
+});
+```
+
+An app in another process reads `x-paybox-now` from each response and webhook
+instead. [Your app's clock](time.md#your-apps-clock) has both.
+
 ### Pointing the test at your own app instead
 
 Keep steps 1–4 and 6–7, and replace the direct provider call with a request to
@@ -165,9 +190,14 @@ for the `host.docker.internal` rules elsewhere.
 - Keep the *sequence* of operations fixed. Ids are stable per run, not per
   resource: inserting an extra payment before the one you assert on changes
   its id.
-- If a provider's signature carries a timestamp (Stripe, WeWire), pass the
-  emulator's `now` into your verifier or widen its tolerance in test
-  configuration — see [Time control](time.md#signatures-that-carry-a-timestamp).
+- Put **your app** on the emulator's clock too. A frozen paybox and an app
+  reading `Date.now()` disagree from the first second, and that, not the
+  provider, is where most flaky payment tests come from. Read `x-paybox-now`,
+  or use `connectClock` from `paybox-emulator/testing` — see
+  [Your app's clock](time.md#your-apps-clock).
+- If a provider's signature carries a timestamp (Stripe, WeWire, Bachs, Quid
+  Payments), your verifier must use that same clock — see
+  [Time control](time.md#signatures-that-carry-a-timestamp).
 
 ## Recipes
 
@@ -200,6 +230,17 @@ paybox webhook retry whd_…            # granted one more attempt
 
 Use `webhooks.retry.schedule: paystack` and `time advance 12h` for the real
 hourly ladder.
+
+### A signature at the edge of its tolerance — does the verifier check it?
+
+```bash
+paybox webhook chaos --signature-skew -6m   # Stripe/WeWire/Bachs/Quid: must be refused
+paybox webhook chaos --signature-skew -4m   # must be accepted
+paybox webhook chaos --signature-skew off
+```
+
+A verifier that never checks the timestamp passes the first; one that reads
+the wall clock under a frozen emulator fails the second.
 
 ### Webhook before the API response — does ordering matter?
 

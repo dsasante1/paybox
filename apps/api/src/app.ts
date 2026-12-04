@@ -10,6 +10,7 @@ import { wewirePlugin } from '@paybox/wewire';
 import { wisePlugin } from '@paybox/wise';
 import { bachsErrorBody, bachsPlugin } from '@paybox/bachs';
 import { paystackPlugin, fail } from '@paybox/paystack';
+import { PAYBOX_NOW_HEADER } from '@paybox/shared';
 import type { PayboxContext } from './context.js';
 import { controlApiPlugin } from './control-api.js';
 import { ssePlugin } from './sse.js';
@@ -37,7 +38,25 @@ export async function buildApp(context: PayboxContext): Promise<FastifyInstance>
     trustProxy: false,
   });
 
-  await app.register(cors, { origin: true });
+  // Expose the clock header to a browser app; CORS hides custom headers
+  // from scripts otherwise.
+  await app.register(cors, { origin: true, exposedHeaders: [PAYBOX_NOW_HEADER] });
+
+  // Every response says what time the emulator thinks it is, so a test can
+  // keep the app's clock in step with a frozen or advanced one without a
+  // second request (docs/time.md, "Your app's clock"). Added at the root, so
+  // it reaches every provider scope and the control plane alike.
+  app.addHook('onSend', async (_request, reply, payload) => {
+    reply.header(PAYBOX_NOW_HEADER, context.clock.nowISO());
+    // Opt-in: Node stamps `Date` from the wall clock, so after an advance a
+    // response's body and its own Date header disagree by however far you
+    // advanced. Off by default because it is a wall-clock header on a real
+    // provider too, and some clients use it to estimate skew.
+    if (context.config.http.virtualDate) {
+      reply.header('date', new Date(context.clock.now()).toUTCString());
+    }
+    return payload;
+  });
 
   // Tolerate a bodyless POST that still declares JSON. curl users and several
   // provider SDKs do this, and Fastify's default parser rejects it outright.

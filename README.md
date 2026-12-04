@@ -176,7 +176,7 @@ The ones most people need first:
 | [Contracts](docs/paystack.md) | What each adapter does and does not implement: [Paystack](docs/paystack.md), [Stripe](docs/stripe.md), [Flutterwave](docs/flutterwave.md), [Kora](docs/kora.md), [Quid Payments](docs/quiddpay.md), [Tingg](docs/tingg.md), [WeWire](docs/wewire.md), [Wise](docs/wise.md), [Bachs](docs/bachs.md) |
 | [Test instruments](docs/test-instruments.md) | Which card or phone number produces which outcome |
 | [Payment lifecycle](docs/payment-lifecycle.md) | Statuses, transitions, refunds, transfers, subscriptions, disputes |
-| [Time control](docs/time.md) | What `time advance` runs, and what it does not |
+| [Time control](docs/time.md) | What `time advance` runs, what it does not, and how to keep your app on the same clock |
 | [Webhooks](docs/webhooks.md) | Signing, retries, replay, failure simulation |
 | [Scenarios](docs/scenarios.md) | Reusable multi-step flows |
 | [CLI](docs/cli.md) | Every command |

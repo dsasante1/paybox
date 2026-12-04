@@ -326,7 +326,8 @@ reminder job leaves the status alone, since Bachs reminds by email only. See
     "failureRate": 0.3,
     "latencyMs": 2000,
     "duplicate": true,
-    "outOfOrder": true }
+    "outOfOrder": true,
+    "signatureSkew": "-6m" }
   ```
 
   | Field | Effect |
@@ -336,6 +337,7 @@ reminder job leaves the status alone, since Bachs reminds by email only. See
   | `latencyMs` | virtual delay before a delivery's first attempt |
   | `duplicate` | two delivery rows per endpoint per event |
   | `outOfOrder` | each delivery gets an independent random delay of up to 5 s of virtual time, so a burst arrives shuffled |
+  | `signatureSkew` | a signed duration (`"-6m"`, `"2m"`) that dates every timestamped signature (Stripe, WeWire, Bachs, Quid Payments) that far from the attempt. Stored and returned as `signatureSkewMs`, which is also accepted. `null` turns it off. Body-only signatures are untouched. See [time.md](time.md#testing-your-verifiers-tolerance). |
 - `DELETE /api/webhooks/chaos` — everything off.
 
 ## Network simulation

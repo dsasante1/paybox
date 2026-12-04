@@ -1,6 +1,8 @@
 import {
+  PAYBOX_NOW_HEADER,
   PayboxError,
   type Clock,
+  type ClockState,
   type IdFactory,
   type PayboxEvent,
   type ProviderId,
@@ -60,7 +62,21 @@ export interface DispatcherOptions {
   retry?: RetryPolicy;
   timeoutMs?: number;
   logger?: { debug(m: string, x?: unknown): void; warn(m: string, x?: unknown): void };
+  /**
+   * The clock's mode and offset, when the clock can report them. Used only to
+   * explain a rejection: a timestamped signature refused while virtual time
+   * has left the wall clock is almost always the receiver's clock, not its
+   * secret. Absent, no such hint is given.
+   */
+  clockState?: () => ClockState;
 }
+
+/**
+ * How far virtual time may sit from the wall clock before a refused
+ * timestamped signature earns a hint. Under the five-minute tolerance every
+ * verifier here uses, so the hint appears before the failures can, not after.
+ */
+const CLOCK_DRIFT_HINT_MS = 60_000;
 
 /**
  * The webhook engine (spec §9, §10, §41).
@@ -81,6 +97,7 @@ export class WebhookDispatcher {
   readonly #retry: RetryPolicy;
   readonly #timeoutMs: number;
   readonly #logger: NonNullable<DispatcherOptions['logger']>;
+  readonly #clockState: DispatcherOptions['clockState'];
   readonly #formatters = new Map<ProviderId, WebhookFormatter>();
   #chaos: WebhookChaos = {};
 
@@ -95,6 +112,7 @@ export class WebhookDispatcher {
       options.retry ?? createRetryPolicy({ jitter: () => this.#random.next() });
     this.#timeoutMs = options.timeoutMs ?? 10_000;
     this.#logger = options.logger ?? { debug: () => {}, warn: () => {} };
+    this.#clockState = options.clockState;
   }
 
   register(formatter: WebhookFormatter): void {
@@ -444,7 +462,7 @@ export class WebhookDispatcher {
         attempt,
         responseStatus: result.status,
         responseBody: result.body,
-        errorMessage: result.error ?? this.#rejectionMessage(result),
+        errorMessage: result.error ?? this.#rejectionMessage(result, delivery.provider),
         durationMs: result.durationMs,
         nextRetryAt: null,
         updatedAt: this.#clock.nowISO(),
@@ -458,7 +476,7 @@ export class WebhookDispatcher {
         attempt,
         responseStatus: result.status,
         responseBody: result.body,
-        errorMessage: result.error ?? this.#rejectionMessage(result),
+        errorMessage: result.error ?? this.#rejectionMessage(result, delivery.provider),
         durationMs: result.durationMs,
         nextRetryAt: null,
         updatedAt: this.#clock.nowISO(),
@@ -472,7 +490,7 @@ export class WebhookDispatcher {
       attempt,
       responseStatus: result.status,
       responseBody: result.body,
-      errorMessage: result.error ?? this.#rejectionMessage(result),
+      errorMessage: result.error ?? this.#rejectionMessage(result, delivery.provider),
       durationMs: result.durationMs,
       nextRetryAt,
       updatedAt: this.#clock.nowISO(),
@@ -505,12 +523,46 @@ export class WebhookDispatcher {
    * acknowledgement lives in the body, and that is precisely the case a
    * developer needs the delivery log to explain.
    */
-  #rejectionMessage(result: TransportResult): string {
+  #rejectionMessage(result: TransportResult, provider: ProviderId): string {
     const httpOk = result.status !== null && result.status >= 200 && result.status < 300;
     if (httpOk) {
       return `Endpoint responded ${result.status} but did not acknowledge the webhook.`;
     }
-    return `Endpoint responded ${result.status}.`;
+    const hint = this.#staleSignatureHint(result, provider);
+    return `Endpoint responded ${result.status}.${hint ? ` ${hint}` : ''}`;
+  }
+
+  /**
+   * Name the likely cause when a timestamped signature is refused under
+   * shifted time.
+   *
+   * A receiver that checks signature freshness against its own wall clock
+   * rejects a perfectly good signature once the emulator's clock is frozen or
+   * advanced, and the 401 that follows reads like a wrong secret. Naming the
+   * clock here is what keeps a developer from blaming the provider -- or
+   * paybox -- for a bug in their own test setup.
+   */
+  #staleSignatureHint(result: TransportResult, provider: ProviderId): string | null {
+    if (result.status === null || ![400, 401, 403].includes(result.status)) return null;
+    if (!this.#formatters.get(provider)?.resignsPerAttempt) return null;
+
+    const skew = this.#chaos.signatureSkewMs ?? 0;
+    if (skew !== 0) {
+      return (
+        `Hint: webhook chaos is dating signatures ${skew < 0 ? 'in the past' : 'in the future'} ` +
+        `(signatureSkewMs ${skew}); a refusal is the expected answer outside your tolerance.`
+      );
+    }
+    const state = this.#clockState?.();
+    if (!state) return null;
+    const shifted = state.mode === 'frozen' || Math.abs(state.offsetMs) > CLOCK_DRIFT_HINT_MS;
+    if (!shifted) return null;
+    return (
+      `Hint: this signature carries a timestamp and the emulator's clock is ` +
+      `${state.mode === 'frozen' ? 'frozen' : 'advanced'}; a verifier that reads the wall ` +
+      `clock will reject it as stale. Use the ${PAYBOX_NOW_HEADER} header as "now" in tests ` +
+      `(docs/time.md, "Your app's clock").`
+    );
   }
 
   async #attempt(delivery: WebhookDelivery): Promise<TransportResult> {
@@ -539,19 +591,30 @@ export class WebhookDispatcher {
    * dashboard shows it was sent.
    */
   async #headersFor(delivery: WebhookDelivery): Promise<Record<string, string>> {
+    // The emulator's notion of "now" travels with every attempt, so a test
+    // can drive the receiving app's clock from the request it is handling
+    // instead of reading the wall clock (docs/time.md). Computed per attempt
+    // and never stored: a stored value would go stale on the first retry.
+    const now = { [PAYBOX_NOW_HEADER]: this.#clock.nowISO() };
+
     const formatter = this.#formatters.get(delivery.provider);
-    if (!formatter?.resignsPerAttempt) return delivery.headers;
+    if (!formatter?.resignsPerAttempt) return { ...delivery.headers, ...now };
 
     const endpoint = await this.#storage.webhooks.endpointById(delivery.endpointId);
     // The endpoint can be deleted mid-flight; the stored headers are then the
     // best we have, and failing the attempt outright would be worse.
-    if (!endpoint) return delivery.headers;
+    if (!endpoint) return { ...delivery.headers, ...now };
 
     const timestamp = this.#clock.now();
     return {
       ...delivery.headers,
+      ...now,
       ...formatter.sign(delivery.payload, endpoint.secret, {
-        timestamp,
+        // `signatureSkewMs` dates the signature away from the attempt, to
+        // exercise the receiver's tolerance window. Secret rotation still
+        // follows the real instant: the skew is a fault in the signature,
+        // not in which secrets are valid.
+        timestamp: timestamp + (this.#chaos.signatureSkewMs ?? 0),
         attempt: delivery.attempt,
         secrets: this.#secretsFor(endpoint, timestamp),
       }),
