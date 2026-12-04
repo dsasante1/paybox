@@ -5,7 +5,7 @@ What each published version of `paybox-emulator` (npm) and `dsasante1/paybox`
 merging to `main` publishes nothing, and everything under **Unreleased** goes
 out with the next tag — see [docs/releasing.md](docs/releasing.md).
 
-## Unreleased
+## 0.6.0 — 2026-12-04
 
 - **Your app's clock** ([time.md](docs/time.md#your-apps-clock)). Most flaky
   payment tests come from time, not the provider: the app reads the wall
