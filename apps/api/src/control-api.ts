@@ -497,9 +497,23 @@ export const controlApiPlugin: FastifyPluginAsync<{ context: PayboxContext }> = 
   );
 
   fastify.get('/webhooks/chaos', async () => dispatcher.getChaos());
-  fastify.post<{ Body: Record<string, unknown> }>('/webhooks/chaos', async (request) =>
-    dispatcher.setChaos(request.body as never),
-  );
+  fastify.post<{ Body: Record<string, unknown> }>('/webhooks/chaos', async (request) => {
+    const { signatureSkew, ...rest } = request.body ?? {};
+    const patch: Record<string, unknown> = { ...rest };
+    // `signatureSkew` is the readable form ("-6m"); `signatureSkewMs` the raw
+    // one. null clears either.
+    if (signatureSkew !== undefined) {
+      patch.signatureSkewMs = signatureSkew === null ? null : signedDuration(signatureSkew);
+    }
+    if (
+      patch.signatureSkewMs !== undefined &&
+      patch.signatureSkewMs !== null &&
+      !Number.isFinite(patch.signatureSkewMs)
+    ) {
+      throw new PayboxError('invalid_request', 'signatureSkewMs must be a number of milliseconds.');
+    }
+    return dispatcher.setChaos(patch as never);
+  });
 
   // Mirrors DELETE /network. Without it, the only way back to a clean slate is
   // knowing to POST each field as null, and the asymmetry between the two
@@ -721,3 +735,19 @@ export const controlApiPlugin: FastifyPluginAsync<{ context: PayboxContext }> = 
     return payment;
   }
 };
+
+/**
+ * A duration that may be negative: "-6m" is six minutes in the past. Only the
+ * signature skew needs a sign; time itself never moves backwards.
+ */
+function signedDuration(value: unknown): number {
+  if (typeof value === 'number') return value;
+  const text = String(value).trim();
+  const negative = text.startsWith('-');
+  try {
+    const ms = parseDuration(negative || text.startsWith('+') ? text.slice(1) : text);
+    return negative ? -ms : ms;
+  } catch (error) {
+    throw new PayboxError('invalid_request', (error as Error).message, { cause: error });
+  }
+}

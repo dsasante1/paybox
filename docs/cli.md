@@ -204,11 +204,17 @@ paybox webhook fail timeout            # http_500 | http_400 | http_429 | timeou
 paybox webhook fail off
 paybox webhook chaos --failure-rate 0.3
 paybox webhook chaos --duplicate true --out-of-order true
+paybox webhook chaos --signature-skew -6m   # timestamped signatures six minutes stale; "off" clears
 paybox webhook chaos --reset           # every chaos setting off
 ```
 
 `chaos` **merges**: each flag changes one knob. `--reset` clears all of them,
 including a forced outcome. Details in [Webhooks](webhooks.md).
+
+`webhook list` prints a hint under the table when a refusal looks like a
+clock problem rather than a wrong secret: a timestamped signature refused
+with a 400, 401 or 403 while the clock is frozen, advanced more than a minute,
+or skewed by chaos. See [time.md](time.md#your-apps-clock).
 
 ## Time
 

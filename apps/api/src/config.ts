@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
+import { resolveStartAt } from './start-presets.js';
 
 export interface PayboxConfig {
   host: string;
@@ -25,6 +26,15 @@ export interface PayboxConfig {
       schedule: 'exponential' | 'paystack';
     };
     timeoutMs: number;
+  };
+  http: {
+    /**
+     * Stamp the HTTP `Date` header on every response with virtual time
+     * rather than the wall clock. Off by default: `x-paybox-now` always
+     * carries virtual time, and `Date` is a wall-clock header at a real
+     * provider too.
+     */
+    virtualDate: boolean;
   };
   providers: Record<string, { enabled: boolean }>;
   security: {
@@ -81,6 +91,7 @@ const DEFAULTS: PayboxConfig = {
     retry: { enabled: true, maxAttempts: 5, schedule: 'exponential' },
     timeoutMs: 10_000,
   },
+  http: { virtualDate: false },
   providers: {
     paystack: { enabled: true },
     stripe: { enabled: true },
@@ -140,7 +151,7 @@ export function loadConfig(options: { configPath?: string; cwd?: string } = {}):
     },
     seed: env.PAYBOX_SEED ?? fromFile.seed ?? DEFAULTS.seed,
     freezeClock: boolFrom(env.PAYBOX_FREEZE_CLOCK, fromFile.freezeClock ?? DEFAULTS.freezeClock),
-    startAt: env.PAYBOX_START_AT ?? fromFile.startAt ?? DEFAULTS.startAt,
+    startAt: resolveStartAt(env.PAYBOX_START_AT ?? fromFile.startAt ?? DEFAULTS.startAt),
     webhooks: {
       retry: {
         enabled: boolFrom(
@@ -159,6 +170,12 @@ export function loadConfig(options: { configPath?: string; cwd?: string } = {}):
       },
       timeoutMs: Number(
         env.PAYBOX_WEBHOOK_TIMEOUT_MS ?? fromFile.webhooks?.timeoutMs ?? DEFAULTS.webhooks.timeoutMs,
+      ),
+    },
+    http: {
+      virtualDate: boolFrom(
+        env.PAYBOX_VIRTUAL_DATE,
+        fromFile.http?.virtualDate ?? DEFAULTS.http.virtualDate,
       ),
     },
     providers: { ...DEFAULTS.providers, ...(fromFile.providers ?? {}) },

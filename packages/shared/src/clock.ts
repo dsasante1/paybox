@@ -27,3 +27,15 @@ export interface ClockState {
 export function toISO(epochMs: number): string {
   return new Date(epochMs).toISOString();
 }
+
+/**
+ * The header carrying the emulator's virtual "now", ISO 8601, on every
+ * provider API response and every webhook attempt.
+ *
+ * It exists for the developer's app, not for paybox: a test can set the app's
+ * clock from the request it is handling, so a frozen or advanced emulator
+ * clock and the app's own idea of "now" cannot disagree (docs/time.md, "Your
+ * app's clock"). No real provider sends it; a receiver that ignores unknown
+ * headers is unaffected.
+ */
+export const PAYBOX_NOW_HEADER = 'x-paybox-now';

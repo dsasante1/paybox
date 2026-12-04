@@ -127,6 +127,7 @@ core. See docs/architecture.md.
 - **`packages/shared`** — types and pure helpers with no runtime deps: canonical statuses, the domain model, seeded `Random`, `IdFactory`, the `Clock` *port* (interface only), currency, and the `PayboxError` taxonomy.
 - **`packages/core`** — `PaymentEngine`, the state machine, `EventBus`, `VirtualClock`, `Scheduler`, and `ports.ts` (the `Storage` interface and all repository interfaces).
 - **`packages/storage`** — the only implementation of the `Storage` port: SQLite via a hand-written Kysely dialect over `node:sqlite`.
+- **`packages/testing`** — the client-side helpers published as **`paybox-emulator/testing`** (`connectClock`, `nowFromHeaders`, `getTime`). It sits outside the dependency chain: it talks to the emulator over HTTP only and **must import nothing**, not even `@paybox/shared`, because `scripts/build.mjs` bundles it on its own and emits its `.d.ts` with `ts.transpileDeclaration`. The build fails if it gains an import. It duplicates `PAYBOX_NOW_HEADER`, and `tests/app-clock.test.ts` checks that the two agree.
 
 ### Invariants that hold the design together
 
@@ -170,6 +171,8 @@ Nothing outside `core/src/time/`, `core/src/random.ts`, `shared/src/ids.ts`, and
 
 **Ids continue across a restart, too.** The id stream is seeded, so each start used to replay it and mint ids already stored ("UNIQUE constraint failed"). The database counts its starts (migration 0023, `storage.idState`, kept by reset). A start after the first mints from `random.fork('boot-<n>')`, while local credentials always come from the seed's own `ids` stream (`keyIds` in `buildContext`): Tingg's and Flutterwave v4's are matched exactly. A fresh database and `:memory:` are byte-identical to before. A database that holds rows in any table but no count (written by an older paybox) counts as already started. `context.random` is that per-start stream too (WeWire's fallback references draw from it); only streams that decide delays and chances (`network`, `webhooks`, jitter) stay on the root, because they store nothing.
 
+**The app's clock is the other half.** paybox's time reaches the developer's app through `x-paybox-now` (`PAYBOX_NOW_HEADER` in `shared/src/clock.ts`). It is on every HTTP response (a root `onSend` hook in `app.ts`) and every webhook attempt (`WebhookDispatcher#headersFor`). On webhooks it is computed per attempt and **never stored** in `delivery.headers`: stored headers are replayed byte-for-byte, so a stored value would be stale on the first retry. The same method applies chaos `signatureSkewMs` to the signing timestamp only, never to secret rotation. The dispatcher's `clockState` option feeds the stale-signature hint in `#rejectionMessage`, which only fires for `resignsPerAttempt` formatters. `PAYBOX_START_AT` also accepts the preset names in `apps/api/src/start-presets.ts`, resolved in `loadConfig` so the restart-resume comparison sees an ISO instant.
+
 **`VirtualClock#at` is load-bearing.** The scheduler runs each due job at the instant it was *scheduled for*, not at the time the clock has since reached. Without it, `time advance 2h` would fire a retry due at T+4s but stamp it T+2h and compute the next attempt from there — so a five-attempt ladder would need five separate advances, and event-log timestamps would be wrong.
 
 ### Storage conventions
@@ -196,7 +199,7 @@ The engine only raises `PayboxError` with a code from the `ERROR_CODES` list. Ea
 
 ## Testing
 
-72 suites, 1311 tests. The load-bearing one is in `tests/paystack-subscriptions.test.ts`: a monthly subscription plus a single `advance` must yield twelve invoices one calendar month apart, each payment stamped at its own period start. If that breaks, `VirtualClock#at` has broken.
+73 suites, 1336 tests. The load-bearing one is in `tests/paystack-subscriptions.test.ts`: a monthly subscription plus a single `advance` must yield twelve invoices one calendar month apart, each payment stamped at its own period start. If that breaks, `VirtualClock#at` has broken.
 
 `tests/helpers.ts` exposes `createHarness()` — in-memory SQLite, clock frozen at a fixed instant, fixed seed. Assertions can therefore be exact (literal ids, exact timestamps, gapless sequence numbers) rather than approximate. Prefer it over ad-hoc setup.
 
