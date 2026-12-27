@@ -208,7 +208,16 @@ export function toStripeError(error: unknown): StripeErrorResponse {
         error: {
           type: shape.type,
           message: error.message,
-          ...(shape.code ? { code: shape.code } : {}),
+          // A route can name Stripe's own code and param where the canonical
+          // mapping is too coarse (`parameter_unknown`, version.ts).
+          ...(typeof error.details.stripeCode === 'string'
+            ? { code: error.details.stripeCode }
+            : shape.code
+              ? { code: shape.code }
+              : {}),
+          ...(typeof error.details.stripeParam === 'string'
+            ? { param: error.details.stripeParam }
+            : {}),
           ...(shape.declineCode ? { decline_code: shape.declineCode } : {}),
           // Stripe puts the charge that failed on the error itself, so an
           // integration can look up the attempt without parsing the message.

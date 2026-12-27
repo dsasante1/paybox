@@ -15,6 +15,56 @@ Verified on **2026-08-28** against:
 Unlike Paystack, Stripe's documentation site is reachable to automated clients,
 so the prose above could be checked directly rather than through a mirror.
 
+**Re-checked 2026-12-04** against `stripe/openapi` at `2026-09-30.endive`
+(the GA spec that day) and docs.stripe.com/changelog/endive, which lists
+`2026-10-28.endive` and `2026-11-18.endive` as additive. See
+[API versions](#api-versions).
+
+## API versions
+
+paybox's account version is still **`2026-08-26.dahlia`**: it is what webhook
+events report as `api_version`, and what a request without a `Stripe-Version`
+header runs under. A request that sends `Stripe-Version` runs under that
+version, as at Stripe, and the official SDKs always send one. Only a dated
+version (`2026-09-30.endive`) is read: anything else (`latest`, a typo) runs
+under the account version. **Real Stripe refuses an unknown version with a
+`400`; paybox does not**, so a malformed header is not caught locally. A beta
+header rides after a `;` (`2026-09-30.endive; foo_beta=v1`): the version is the
+part before it.
+
+Endive (`2026-09-30.endive` and later) is a breaking release. What it changes
+in paybox's surface:
+
+- **`payment_method_types` is removed from requests** to create, update and
+  confirm a PaymentIntent, create and update a SetupIntent, and create a
+  Checkout Session. Under Endive such a request is refused the way Stripe
+  refuses any unknown parameter: `400`, `invalid_request_error`,
+  `code: parameter_unknown`, `param: payment_method_types`. The objects still
+  report `payment_method_types`.
+- **Checkout Sessions take `allowed_payment_method_types`** and echo it
+  (`null` when unset). The hosted page offers card only whatever the filter
+  says.
+
+- **Subscriptions can be paused on demand** (`POST /v1/subscriptions/{id}/pause`)
+  and report `status_details` while paused. See
+  [Pausing and resuming](#pausing-and-resuming).
+
+- **PaymentIntents carry `payment_record`**, always `null`. Stripe fills it
+  only for an account with Orchestration ("If you've enabled Orchestration …
+  Stripe automatically creates a PaymentRecord for each PaymentIntent",
+  docs.stripe.com/payments/payment-records, read 2026-12-26), and paybox's
+  account has none. It appears wherever an intent does (alone, in a list,
+  expanded), on Endive requests only. The Payment Records API itself is not
+  served.
+- **Checkout's new `ui_mode: form`** ("displayed using the Checkout form on
+  your website") is refused, along with `elements` and `embedded_page`: all
+  three are drawn by Stripe.js on the merchant's site, which paybox does not
+  emulate. `400 invalid_request_error`, `param: ui_mode`. Before 2026-12-26
+  paybox ignored `ui_mode` and served a hosted page whatever was asked.
+
+Not implemented from Endive: everything else in the release that touches
+objects paybox does not model.
+
 ---
 
 ## The one thing to understand first
@@ -157,6 +207,11 @@ A **declined** card leaves the session `open`, so the payer can try another —
 which is what Stripe does, and follows from a PaymentIntent surviving its own
 failure.
 
+`ui_mode` is `hosted_page`, and asking for it explicitly works. Asking for
+`form`, `elements` or `embedded_page` is refused (see Endive above). Until
+2026-12-04 paybox reported `hosted`, which is in neither Dahlia's enum nor
+Endive's.
+
 ## Billing
 
 A canonical **Plan is a Stripe Price** — an amount plus how often. Stripe's
@@ -192,6 +247,38 @@ period end" as a **flag on an active subscription**, not a status of its own.
 `invoice.created` is raised **one hour** before the debit for Stripe, against
 Paystack's three days, because Stripe finalises an invoice shortly after
 creating it. That lead time is per-provider.
+
+### Pausing and resuming
+
+`POST /v1/subscriptions/{id}/pause` moves an active, trialing or past-due
+subscription to `paused`. "A paused subscription does not generate invoices and
+will not advance to new billing periods": its scheduled renewals are withdrawn,
+and `paybox time advance` past a renewal date raises nothing. While paused it
+carries `status_details: { paused: { type: "subscription", transitioned_at,
+subscription: { type: "pause_requested" } } }`. `bill_for` and
+`invoicing_behavior` are accepted and have no effect, because paybox meters no
+usage and prorates nothing on a pause. Pausing a paused subscription is a
+`400`, so of two pauses sent at once one succeeds and the other is refused.
+
+`POST /v1/subscriptions/{id}/resume`:
+
+- `billing_cycle_anchor: now` (the default) starts a new period at once, so
+  the resumption invoice is raised and charged immediately.
+- `billing_cycle_anchor: unchanged` (a string on Dahlia, `{ type }` on Endive)
+  keeps the original cycle: the next renewal is the first period boundary
+  after now. **No proration** is generated for the paused time.
+- `payment_behavior: resume_on_payment_success` returns the subscription to
+  `paused` if that first charge fails. Stripe keeps it `paused` throughout;
+  paybox resumes it and pauses it again, so the timeline shows `active` and
+  `past_due` in between.
+
+Webhooks: `customer.subscription.paused` and `customer.subscription.resumed`,
+each beside `customer.subscription.updated`, as Stripe sends them.
+
+Pausing is the only way a subscription reaches `paused`. The status is
+canonical (core's state machine has it), but no other adapter produces it:
+Paystack reports it as `non-renewing`, Flutterwave as `cancelled` (its
+reversible deactivation) and Bachs as `paused`, its own word.
 
 ### Checkout in subscription mode
 
@@ -294,8 +381,9 @@ expected to react.
    than silently billing only the first. There is no `subscription_items` API.
 3. Invoices are **read-only**. Stripe's draft/finalise/void/pay lifecycle is
    not modelled: an invoice here is created open and settles or fails.
-4. `trialing`, `paused`, `incomplete` and `incomplete_expired` subscription
-   states are not modelled. Neither are trials or proration.
+4. `incomplete` and `incomplete_expired` subscription states are not
+   modelled. `paused` is, through the pause endpoint only: an automatic pause
+   after a failed payment is not.
 5. Prices must be **recurring**. A one-off price has no plan to model, so it is
    refused rather than stored as something it is not.
 6. **The intent and its charge are one row.** `pi_…` and `ch_…` address the

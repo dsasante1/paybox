@@ -107,6 +107,10 @@ const SUBSCRIPTION_TO_PAYSTACK: Record<SubscriptionStatus, string> = {
   active: 'active',
   non_renewing: 'non-renewing',
   attention: 'attention',
+  // Paystack has no pause either, and its adapter never produces one. A
+  // subscription that will not charge again until something changes is what
+  // Paystack calls non-renewing.
+  paused: 'non-renewing',
   completed: 'complete',
   cancelled: 'cancelled',
 };

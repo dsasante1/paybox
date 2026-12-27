@@ -2349,7 +2349,10 @@ export class PaymentEngine {
       assertSubscriptionTransition(subscription.status, to);
 
       const now = this.#clock.nowISO();
-      const stops = to === 'completed' || to === 'cancelled' || to === 'non_renewing';
+      // `paused` stops renewals too: nothing is due until it is resumed, and
+      // resuming sets a new due date.
+      const stops =
+        to === 'completed' || to === 'cancelled' || to === 'non_renewing' || to === 'paused';
       const updated = await tx.subscriptions.update(subscriptionId, {
         status: to,
         providerStatus: to,
