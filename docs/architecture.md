@@ -698,3 +698,28 @@ old behaviour.
   events from inside the call, so the adapter writes its own record first,
   keyed by an id it minted. The webhook must already be able to read the name
   or reference the merchant just sent.
+
+## Seams added in December 2026
+
+Both are opt-in. Nothing that existed before calls them, so no other adapter
+is affected.
+
+### `reverseTransfer(…, { returnedByRail: true })`: part of a payout comes back
+
+`reverseTransfer` used to work only between balances, where the destination
+pot gives the money back. Quid can return part of a payout already paid to a
+bank or wallet ("the payout stays paid until its full principal is
+returned"). With `returnedByRail`, the part is credited to the source,
+`amountReversed` grows, and the transfer stays `successful`. An amount that
+would reach the full principal is refused. A full return is still the
+`reversed` transition, whose release already subtracts `amountReversed`, so
+part returns and the full one never credit the same money twice.
+
+### `WebhookDispatcher.probe`: one request that is not a delivery
+
+Bachs checks that an app's webhook answers a signed `app.webhook_test` before
+the app is published. That request must reach the developer's server the way
+deliveries do, through the same transport and with `x-paybox-now`, so a test's
+recording transport sees it. It must not be a delivery: nothing is stored,
+nothing is retried, and chaos settings do not apply. `probe` sends exactly
+one request and returns the transport's result.

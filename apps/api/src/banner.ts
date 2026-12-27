@@ -75,6 +75,7 @@ export function printBanner(options: {
   out(`    Tingg payouts ${tinggKeys.payoutsUsername} / ${tinggKeys.payoutsPassword}`);
   out(`    WeWire     ${wewireKeys.secretKey}`);
   out(`    Wise       ${wiseKeys.apiToken}`);
+  out(`    Wise HMAC  ${wiseKeys.hmacSecret}`);
   // Bachs signs webhooks with a per-endpoint `whsec_` secret, returned once
   // when the endpoint is registered through POST /v1/webhooks/endpoints.
   out(`    Bachs      ${bachsKeys.secretKey}`);

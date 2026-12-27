@@ -87,12 +87,18 @@ export type TransferStatus = (typeof TRANSFER_STATUSES)[number];
  * lets a merchant's dunning and access logic tell "paying" from "trying" --
  * which is the distinction the whole free-trial pattern turns on. Paystack has
  * no trial concept, so its adapter never produces one.
+ *
+ * `paused` is a subscription that exists, bills nothing and does not advance,
+ * until it is resumed. Stripe added on-demand pausing in 2026-09-30.endive
+ * (`POST /v1/subscriptions/{id}/pause`); only its adapter produces it, and
+ * every other adapter maps it to the closest status of its own.
  */
 export const SUBSCRIPTION_STATUSES = [
   'trialing',
   'active',
   'non_renewing',
   'attention',
+  'paused',
   'completed',
   'cancelled',
 ] as const;

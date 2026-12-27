@@ -75,6 +75,12 @@ export interface SerializeChargeOptions {
   authModel?: KoraAuthModel | null;
   /** The message Kora shows the payer, e.g. the OTP prompt. */
   message?: string;
+  /** Kora's own failure message, where a step-up decided it (flows.ts). */
+  responseMessage?: string;
+  /** `authorization`: `required_fields`, or the `redirect_url` to send the payer to. */
+  authorization?: Record<string, unknown>;
+  /** "attempts_left", after a wrong PIN or OTP. */
+  attemptsLeft?: number;
 }
 
 /** A charge, as `/charges/*` and `/charges/:reference` return it. */
@@ -101,7 +107,9 @@ export function serializeCharge(payment: Payment, options: SerializeChargeOption
     payment_method: method,
     ...(options.authModel ? { auth_model: options.authModel } : {}),
     ...(options.message ? { message: options.message } : {}),
-    response_message: responseMessage(status, payment.failureCode),
+    ...(options.authorization ? { authorization: options.authorization } : {}),
+    ...(options.attemptsLeft !== undefined ? { attempts_left: options.attemptsLeft } : {}),
+    response_message: options.responseMessage ?? responseMessage(status, payment.failureCode),
     customer: customerBlock(payment, options.customer),
     ...(payment.paymentMethod === 'card' ? { card: cardBlock(payment) } : {}),
     ...(payment.paymentMethod === 'mobile_money'

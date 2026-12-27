@@ -565,6 +565,22 @@ export class WebhookDispatcher {
     );
   }
 
+  /**
+   * One request to a webhook URL that is not a delivery: not stored, not
+   * retried, not subject to chaos. For a provider's check that a URL answers
+   * (Bachs' `app.webhook_test` when an app is published). Goes through the
+   * same transport, so a test's recording transport sees it, and carries the
+   * same `x-paybox-now` as every delivery.
+   */
+  async probe(request: { url: string; body: string; headers: Record<string, string> }): Promise<TransportResult> {
+    return this.#transport.send({
+      url: request.url,
+      body: request.body,
+      headers: { 'content-type': 'application/json', ...request.headers, [PAYBOX_NOW_HEADER]: this.#clock.nowISO() },
+      timeoutMs: this.#timeoutMs,
+    });
+  }
+
   async #attempt(delivery: WebhookDelivery): Promise<TransportResult> {
     const forced = this.#pickForcedOutcome();
     if (forced) return simulateOutcome(forced);

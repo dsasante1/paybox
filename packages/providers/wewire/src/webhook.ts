@@ -23,15 +23,23 @@ import { serializeAfrica, serializeWebhookTransaction, walletIdFor } from './ser
  * recorded on the transfer's metadata at creation, so the formatter reads it
  * rather than guessing from the currency.
  *
- * Two deliberate absences, both stated in docs/wewire.md:
- *
- *   transaction.pay_in    Fires when a virtual account is credited. paybox
- *                         does not provision WeWire virtual accounts, so
- *                         nothing can produce it. Emitting it for a Ghana
- *                         collection would be wrong -- WeWire sends
- *                         `collection.completed` for that.
- *   subcustomer.*         paybox has no KYC review lifecycle to report on.
+ * Onboarding events (`subcustomer.kyc_status_updated`,
+ * `subcustomer.enhanced_kyc_status_updated`,
+ * `subcustomer.beneficial_owner.status_updated`,
+ * `virtual_account.status_updated`) and `transaction.pay_in` are recorded
+ * under WeWire's own name with WeWire's payload already built
+ * (onboarding.ts), because they describe resources the engine has no model
+ * for. The formatter passes them through. `transaction.pay_in` fires only for
+ * a virtual-account deposit: a Ghana collection is `collection.completed`.
  */
+export const WEWIRE_PASSTHROUGH_EVENTS: ReadonlySet<string> = new Set([
+  'subcustomer.kyc_status_updated',
+  'subcustomer.enhanced_kyc_status_updated',
+  'subcustomer.beneficial_owner.status_updated',
+  'virtual_account.status_updated',
+  'transaction.pay_in',
+]);
+
 export class WewireWebhookFormatter implements WebhookFormatter {
   readonly provider = 'wewire' as const;
 
@@ -47,6 +55,10 @@ export class WewireWebhookFormatter implements WebhookFormatter {
     context: FormatterContext,
   ): Promise<FormattedWebhook | FormattedWebhook[] | null> {
     const { storage } = context;
+
+    if (WEWIRE_PASSTHROUGH_EVENTS.has(event.type)) {
+      return { eventType: event.type, body: { eventType: event.type, data: event.data } };
+    }
 
     if (event.resourceType === 'transfer') {
       const transfer = await storage.transfers.byId(event.resourceId);

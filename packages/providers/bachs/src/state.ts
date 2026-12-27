@@ -521,9 +521,31 @@ export interface StoredAccount {
   balanceCurrencies: string[];
   values: Record<string, StoredRequirementValue>;
   isActive: boolean;
+  /**
+   * Who logs in (connect/seller-dashboard): `none`, `light` or `full`.
+   * Absent on rows written before 2026-12, which read as `none`.
+   */
+  dashboard?: 'none' | 'light' | 'full';
+  /** The switches the platform set; read through `dashboardFeaturesOf`. */
+  dashboardFeatures?: Partial<Record<DashboardSwitch, boolean>>;
+  dashboardAccess?: 'not_invited' | 'invited' | 'active';
+  /** Soft deletion: set once, never cleared. */
+  closedAt?: string | null;
+  closedReason?: string | null;
+  /**
+   * A business that is not a connected account of this platform: one that
+   * connected to an app through OAuth (routes-apps.ts). Its `parent` is empty.
+   */
+  independent?: boolean;
   createdAt: string;
   updatedAt: string;
 }
+
+export type DashboardSwitch =
+  | 'payout_schedule'
+  | 'manual_payouts'
+  | 'change_payout_destination'
+  | 'refunds';
 
 export interface StoredPerson {
   seq: number;

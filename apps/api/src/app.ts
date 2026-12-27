@@ -324,6 +324,7 @@ export async function buildApp(context: PayboxContext): Promise<FastifyInstance>
           baseUrl: context.baseUrl,
           basePath: '/quiddpay',
           allowAnyKey: context.config.security.allowAnyKey,
+          cashDeposits: context.config.providers.quiddpay?.cashDeposits === true,
         });
       },
       { prefix: '/quiddpay' },
@@ -408,6 +409,7 @@ export async function buildApp(context: PayboxContext): Promise<FastifyInstance>
           allowAnyKey: context.config.security.allowAnyKey,
           autoAdvance: context.config.simulation.autoAdvance,
           autoAdvanceDelayMs: context.config.simulation.autoAdvanceDelayMs,
+          autoApproveSubCustomers: context.config.providers.wewire?.autoApproveSubCustomers === true,
         });
       },
       { prefix: '/wewire' },
@@ -443,6 +445,7 @@ export async function buildApp(context: PayboxContext): Promise<FastifyInstance>
           ids: context.ids,
           baseUrl: context.baseUrl,
           basePath: '/wise',
+          hmacSecret: context.wiseKeys.hmacSecret,
           allowAnyKey: context.config.security.allowAnyKey,
           autoAdvance: context.config.simulation.autoAdvance,
           autoAdvanceDelayMs: context.config.simulation.autoAdvanceDelayMs,

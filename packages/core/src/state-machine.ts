@@ -108,10 +108,14 @@ const SUBSCRIPTION_TRANSITIONS: Readonly<
 > = {
   // A trial ends by billing (active), or by the customer leaving before it
   // does. It cannot go to `attention`: nothing has been charged to fail.
-  trialing: ['active', 'non_renewing', 'cancelled', 'completed'],
-  active: ['non_renewing', 'attention', 'completed', 'cancelled'],
+  trialing: ['active', 'non_renewing', 'paused', 'cancelled', 'completed'],
+  active: ['non_renewing', 'attention', 'paused', 'completed', 'cancelled'],
   non_renewing: ['completed', 'cancelled', 'active'],
-  attention: ['active', 'non_renewing', 'completed', 'cancelled'],
+  attention: ['active', 'non_renewing', 'paused', 'completed', 'cancelled'],
+  // A paused subscription bills nothing until it is resumed, or ends. It is
+  // deliberately not renewable (`isRenewable`), so a renewal job that comes
+  // due while it is paused does nothing.
+  paused: ['active', 'cancelled'],
   completed: [],
   cancelled: [],
 };

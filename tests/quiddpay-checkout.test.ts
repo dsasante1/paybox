@@ -14,7 +14,7 @@ import {
  * Shapes transcribed from Quid's published OpenAPI document
  * (`docs.quiddpayments.com/openapi.json`, contract `2026-06`), the merchant
  * guide at `/merchant-api.md` and the webhook and testing pages, all read
- * 2026-09-15.
+ * 2026-09-15, and re-checked against the document as published on 2026-12-04.
  */
 let app: FastifyInstance;
 let context: PayboxContext;
@@ -38,6 +38,30 @@ afterEach(async () => {
   await app.close();
   await context.shutdown();
 });
+
+/**
+ * Rebuild the app with branch cash deposit switched on. Quid has it off
+ * (llms.txt, read 2026-12-04), and so does paybox by default.
+ */
+async function enableCash() {
+  await app.close();
+  await context.shutdown();
+  transport = new RecordingTransport();
+  const { config } = loadConfig();
+  config.providers.quiddpay = { enabled: true, cashDeposits: true };
+  context = await buildContext({ config, transport, logSink: () => {} });
+  app = await buildApp(context);
+  await app.ready();
+}
+
+/** A bank-transfer attempt: no teller and no prompt, so only the simulator settles it. */
+const startBankTransfer = async (sessionId: string) =>
+  (
+    await publicPost(`${API}/checkout/sessions/${sessionId}/provider-attempts`, {
+      rail: 'bank_transfer',
+      sender: { bank_id: 'gcb-bank', account_name: 'Ama Mensah', account_number: '1234567890' },
+    })
+  ).json();
 
 const key = () => context.quiddpayKeys.apiKey;
 const auth = () => ({ authorization: `Bearer ${key()}`, 'content-type': 'application/json' });
@@ -261,7 +285,10 @@ describe('the mobile-money flow', () => {
 
     const response = await publicPost(
       `${API}/checkout/sessions/${session.id}/provider-attempts`,
-      { rail: 'cash' },
+      {
+        rail: 'bank_transfer',
+        sender: { bank_id: 'gcb-bank', account_name: 'Ama Mensah', account_number: '1234567890' },
+      },
     );
 
     expect(response.statusCode).toBe(409);
@@ -311,7 +338,38 @@ describe('bank transfer and cash', () => {
     expect(declared.finalized).toBe(false);
   });
 
+  it('refuses cash while the platform has it turned off, which is the default', async () => {
+    const session = await openSession();
+
+    // "this endpoint then returns 409 with RAIL_UNAVAILABLE and issues or
+    // replays no slip" (openapi.json, createCashDepositSlip, read 2026-12-04).
+    const slip = await post(`${API}/checkout/cash-slips`, {
+      session_id: session.id,
+      amount_minor: 307038,
+    });
+    expect(slip.statusCode).toBe(409);
+    expect(slip.json().error).toEqual({
+      code: 'RAIL_UNAVAILABLE',
+      message: 'Cash payments are not available.',
+    });
+
+    const attempt = await publicPost(`${API}/checkout/sessions/${session.id}/provider-attempts`, {
+      rail: 'cash',
+    });
+    expect(attempt.statusCode).toBe(409);
+    expect(attempt.json().error.code).toBe('RAIL_UNAVAILABLE');
+
+    // "Cash listed with another rail is dropped."
+    const options = (await publicGet(`${API}/checkout/options`)).json();
+    expect(options.payment_rails.map((rail: { value: string }) => rail.value)).toEqual([
+      'momo',
+      'bank_transfer',
+    ]);
+    expect(options.cash_instruments).toEqual([]);
+  });
+
   it('issues one cash slip per session', async () => {
+    await enableCash();
     const session = await openSession();
     const first = await post(`${API}/checkout/cash-slips`, {
       session_id: session.id,
@@ -329,15 +387,15 @@ describe('bank transfer and cash', () => {
     expect(second.statusCode).toBe(200);
     expect(second.json().replayed).toBe(true);
     expect(second.json().slip_token).toBe(first.json().slip_token);
+    // Required on `CashDepositSlipResponse` (read 2026-12-04).
+    expect(first.json().description).toBe('Order payment');
   });
 });
 
 describe('the test simulator', () => {
-  it('settles a cash deposit that no teller could confirm', async () => {
+  it('settles a bank transfer that nothing else could confirm', async () => {
     const session = await openSession();
-    const started = (
-      await publicPost(`${API}/checkout/sessions/${session.id}/provider-attempts`, { rail: 'cash' })
-    ).json();
+    const started = await startBankTransfer(session.id);
 
     const simulated = (
       await post(`${API}/test/payment-attempts/${started.attempt_reference}/simulate`, {
@@ -354,9 +412,7 @@ describe('the test simulator', () => {
 
   it('leaves the session payable for an outcome that is not a decision', async () => {
     const session = await openSession();
-    const started = (
-      await publicPost(`${API}/checkout/sessions/${session.id}/provider-attempts`, { rail: 'cash' })
-    ).json();
+    const started = await startBankTransfer(session.id);
 
     const simulated = (
       await post(`${API}/test/payment-attempts/${started.attempt_reference}/simulate`, {
@@ -378,9 +434,7 @@ describe('the test simulator', () => {
 
   it('refuses to simulate against a session that is already final', async () => {
     const session = await openSession();
-    const started = (
-      await publicPost(`${API}/checkout/sessions/${session.id}/provider-attempts`, { rail: 'cash' })
-    ).json();
+    const started = await startBankTransfer(session.id);
     await post(`${API}/test/payment-attempts/${started.attempt_reference}/simulate`, {
       outcome: 'paid',
     });
@@ -401,7 +455,18 @@ describe('the public checkout view', () => {
 
     expect(publicView.merchant_name).toBe('paybox Test Merchant');
     expect(publicView.customer_name).toBe('Ama Mensah');
-    expect(publicView.allowed_rails).toEqual(['momo', 'bank_transfer', 'cash']);
+    expect(publicView.allowed_rails).toEqual(['momo', 'bank_transfer']);
+    // Fields `PublicCheckoutSession` requires as of 2026-12-04.
+    expect(publicView).toMatchObject({
+      environment: 'test',
+      livemode: false,
+      line_items: [
+        { code: 'ORDER', name: 'Order payment', amount_minor: 307038, currency: 'GHS' },
+      ],
+      receipt_email_available: true,
+      momo_attempt: null,
+      bank_collection_available: true,
+    });
     // No credential and no merchant-only link reach a payer's browser.
     expect(publicView.checkout_url).toBeUndefined();
     expect(publicView.api_key).toBeUndefined();
@@ -544,12 +609,8 @@ describe('webhooks', () => {
 
     // Driven through the test simulator: both.
     const simulated = await openSession({ invoice_ref: 'INV-2026-004' });
-    const cash = (
-      await publicPost(`${API}/checkout/sessions/${simulated.id}/provider-attempts`, {
-        rail: 'cash',
-      })
-    ).json();
-    await post(`${API}/test/payment-attempts/${cash.attempt_reference}/simulate`, {
+    const transfer = await startBankTransfer(simulated.id);
+    await post(`${API}/test/payment-attempts/${transfer.attempt_reference}/simulate`, {
       outcome: 'paid',
     });
     await advance('30s');
@@ -564,10 +625,10 @@ describe('webhooks', () => {
       .map((request) => JSON.parse(request.body))
       .find((body) => body.type === 'test.payment.paid');
     expect(test.data.test_payment).toMatchObject({
-      payment_reference: cash.attempt_reference,
+      payment_reference: transfer.attempt_reference,
       session_reference: simulated.id,
       outcome: 'paid',
-      rail: 'cash',
+      rail: 'bank_transfer',
       amount_minor: 307038,
       synthetic: true,
     });

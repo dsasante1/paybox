@@ -1,3 +1,4 @@
+import { readPause } from './pause.js';
 import type { PayboxEvent } from '@paybox/shared';
 import type {
   FormattedWebhook,
@@ -97,6 +98,10 @@ const EVENT_MAP: Record<string, readonly string[]> = {
   // A trial converting to paid is an update, not a creation.
   'subscription.active': ['customer.subscription.updated'],
   'subscription.trial_ending': ['customer.subscription.trial_will_end'],
+  // Endive's on-demand pause: both the specific event and the update, as
+  // Stripe sends both. Resuming is `subscription.active` from `paused`, which
+  // #typesFor turns into `customer.subscription.resumed`.
+  'subscription.paused': ['customer.subscription.paused', 'customer.subscription.updated'],
   'subscription.cancelled': ['customer.subscription.deleted'],
   'subscription.completed': ['customer.subscription.deleted'],
   'invoice.created': ['invoice.created'],
@@ -164,7 +169,10 @@ export class StripeWebhookFormatter implements WebhookFormatter {
     event: PayboxEvent,
     context: FormatterContext,
   ): Promise<FormattedWebhook[] | null> {
-    const types = EVENT_MAP[event.type];
+    const types =
+      event.type === 'subscription.active' && event.previousStatus === 'paused'
+        ? ['customer.subscription.resumed', 'customer.subscription.updated']
+        : EVENT_MAP[event.type];
     if (!types || types.length === 0) return null;
 
     // Stripe reports one thing happening on several objects: a settlement is
@@ -269,6 +277,7 @@ export class StripeWebhookFormatter implements WebhookFormatter {
         items,
         plans,
         products,
+        pause: await readPause(storage, subscription.id),
       });
     }
 

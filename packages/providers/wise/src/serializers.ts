@@ -147,6 +147,10 @@ export function serializeTransfer(
     targetValue: toMajor(targetAmountMinor, targetCurrency),
     customerTransactionId: (meta.customer_transaction_id as string | undefined) ?? null,
     payinSessionId: null,
+    // Added 2026-11-23 (docs.wise.com/changelog): `standard`, `third_party`
+    // or `charge`. paybox models neither originator transfers nor Charges, so
+    // every transfer it makes is a standard one.
+    type: 'standard',
   };
 }
 

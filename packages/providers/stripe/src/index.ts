@@ -67,3 +67,4 @@ export {
 } from './serializers.js';
 export { stripePlugin, registerStripe, type StripePluginOptions } from './routes.js';
 export { STRIPE_COVERAGE } from './coverage.js';
+export { StripeResumeWatcher } from './pause.js';
