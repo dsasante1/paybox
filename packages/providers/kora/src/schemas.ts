@@ -47,8 +47,15 @@ export const encryptedChargeSchema = z.object({
   charge_data: z.string().min(1).optional(),
 });
 
+/**
+ * Card and mobile-money charges: "The reference must be at least 8 characters
+ * long" (accepting-card-payments-with-apis and mobile-money-apis, both updated
+ * after 2026-08-29 and read 2026-12-04).
+ */
+const chargeReference = z.string().min(8, 'The reference must be at least 8 characters long.');
+
 export const cardChargeSchema = z.object({
-  reference: z.string().min(1),
+  reference: chargeReference,
   amount: majorAmount,
   currency: currency.optional(),
   customer,
@@ -68,7 +75,13 @@ export const authorizeChargeSchema = z.object({
   transaction_reference: z.string().min(1).optional(),
   reference: z.string().min(1).optional(),
   authorization: z
-    .object({ pin: z.string().optional(), otp: z.string().optional() })
+    .object({
+      pin: z.string().optional(),
+      otp: z.string().optional(),
+      // AVS: the billing address; CARD_ENROLL: the phone tied to the account.
+      avs: z.record(z.string(), z.unknown()).optional(),
+      phone: z.string().optional(),
+    })
     .optional(),
   token: z.string().optional(),
   pin: z.string().optional(),
@@ -86,7 +99,7 @@ export const bankTransferSchema = z.object({
 });
 
 export const mobileMoneySchema = z.object({
-  reference: z.string().min(1),
+  reference: chargeReference,
   amount: majorAmount,
   currency: currency.optional(),
   customer,
