@@ -21,6 +21,11 @@ carrying a full browser header set (`Sec-Fetch-*`, `Accept-Language`) is served
 normally. The spec remains the authority for field shapes; the prose is what
 documents behaviour the spec types generically.
 
+**Re-checked 2026-12-04: no change.** `dist/paystack.yaml` on `main` still has
+blob SHA `efa5c8d…`; the last commit to it is 2026-06-09. The repository's
+newer activity is an unmerged pull request (#73, direct-debit parameters),
+which is not part of the published spec and is not followed here.
+
 Re-verify against a current SHA before relying on any of this. Provider APIs
 change, and nothing here is generated from a live schema at build time.
 

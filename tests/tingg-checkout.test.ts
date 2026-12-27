@@ -94,6 +94,10 @@ function payload(overrides: Record<string, unknown> = {}): Record<string, unknow
     fail_redirect_url: 'https://merchant.example/no',
     customer_email: 'john@example.com',
     payment_option_code: 'SAFKE',
+    due_date: '2026-12-31 23:59:59',
+    invoice_number: 'INV-0001',
+    request_description: 'Order 0001',
+    is_offline: false,
     ...overrides,
   };
 }
@@ -283,6 +287,69 @@ describe('custom checkout', () => {
     const payment = await context.engine.resolvePayment('tingg', 'MTX-0001');
     expect(payment?.status).toBe('failed');
     expect(payment?.providerStatus).toBe('180');
+  });
+
+  it('requires the fields checkout-charge now marks required', async () => {
+    // combined-checkout-charge, updated 2026-11-24, read 2026-12-04.
+    for (const field of [
+      'customer_email',
+      'due_date',
+      'invoice_number',
+      'request_description',
+      'is_offline',
+      'payment_option_code',
+    ]) {
+      const response = await post(CHECKOUT + '/checkout-charge', payload({ [field]: undefined }));
+      expect(response.statusCode, field).toBe(400);
+    }
+  });
+
+  it('pays a charged request through Tingg’s simulation endpoint', async () => {
+    await post(CHECKOUT + '/checkout-charge', payload({ msisdn: '254700000001' }));
+    const simulation = {
+      customer_name: 'John Doe',
+      msisdn: '254700000001',
+      account_number: 'ACC_0001',
+      currency_code: 'KES',
+      merchant_transaction_id: 'MTX-0001',
+      amount: 600,
+      narration: 'Simulate payment',
+      service_code: 'TINGGTEST',
+      payment_mode: 'mobile',
+    };
+    const response = await post(CHECKOUT + '/simulation/request', simulation);
+    expect(response.statusCode).toBe(200);
+    // docs.tingg.africa/reference/simulate-payment, read 2026-12-04.
+    expect(response.json()).toEqual({ status: 1, data: 'Payment pending acknowledgement' });
+
+    let payment = await context.engine.resolvePayment('tingg', 'MTX-0001');
+    expect(payment?.status).toBe('successful');
+
+    // The number would have declined; the simulation decided instead, and the
+    // queued outcome no longer fires.
+    await advance('10s');
+    payment = await context.engine.resolvePayment('tingg', 'MTX-0001');
+    expect(payment?.status).toBe('successful');
+
+    // Nothing left to pay.
+    const again = await post(CHECKOUT + '/simulation/request', simulation);
+    expect(again.statusCode).not.toBe(200);
+  });
+
+  it('refuses to simulate a request that was never charged', async () => {
+    await post(CHECKOUT + '/checkout/request', payload());
+    const response = await post(CHECKOUT + '/simulation/request', {
+      customer_name: 'John Doe',
+      msisdn: '254700000000',
+      account_number: 'ACC_0001',
+      currency_code: 'KES',
+      merchant_transaction_id: 'MTX-0001',
+      amount: 600,
+      narration: 'Simulate payment',
+      service_code: 'TINGGTEST',
+      payment_mode: 'mobile',
+    });
+    expect(response.statusCode).not.toBe(200);
   });
 
   it('charges a checkout that was only logged', async () => {
