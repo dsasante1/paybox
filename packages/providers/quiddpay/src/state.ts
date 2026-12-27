@@ -95,6 +95,77 @@ export interface StoredRecipient {
   rejectionReason: string;
   channelId: string;
   customerId: string;
+  /** `PayoutRecipientCategoryEnum`; absent on rows written before 2026-12. */
+  category?: string;
+  /** Active recipient groups it belongs to; absent before 2026-12. */
+  groupIds?: string[];
+  /** The merchant's own code, set by a recipient CSV import. */
+  recipientReference?: string;
+  createdAt: string;
+}
+
+/** A recipient group: organises recipients, never changes payment details. */
+export interface StoredRecipientGroup {
+  id: string;
+  name: string;
+  description: string;
+  createdAt: string;
+  archivedAt: string | null;
+}
+
+/** One line of a payout batch. A draft's lines may be incomplete. */
+export interface StoredBatchItem {
+  clientReference: string;
+  recipientId: string | null;
+  amountMinor: number;
+  currency: string;
+  notes: string;
+  replacesPayoutId?: string;
+}
+
+/** A payout batch. `state` names are paybox's; Quid publishes none. */
+export interface StoredBatch {
+  id: string;
+  clientReference: string;
+  name: string;
+  walletId: string | null;
+  version: number;
+  state: 'draft' | 'completed' | 'cancelled' | 'replaced';
+  items: StoredBatchItem[];
+  /** Payout transfer ids, in item order, once submitted. */
+  payoutIds: string[];
+  replacedBatchId: string | null;
+  cancelReason: string;
+  /** The last quote issued for this version. */
+  quote: { version: number; hash: string; expiresAt: string } | null;
+  createdAt: string;
+}
+
+/** One parsed CSV row of an import. */
+export interface StoredImportRow {
+  row: number;
+  clientReference: string;
+  status: 'valid' | 'invalid';
+  issues: { code: string; field: string; message: string }[];
+  /** Normalised cell values, unmasked; masked when serialised. */
+  values: Record<string, string>;
+  name: string;
+  account: string;
+  category: string;
+  group: string;
+}
+
+/** A CSV import preview. `state` names are paybox's; Quid publishes none. */
+export interface StoredImport {
+  id: string;
+  clientReference: string;
+  kind: 'recipient' | 'payout';
+  state: 'previewed' | 'accepted';
+  checksum: string;
+  rows: StoredImportRow[];
+  selectedRows: number[];
+  contributors: string[];
+  result: Record<string, unknown>;
   createdAt: string;
 }
 
@@ -167,6 +238,21 @@ export function quiddpayState(storage: Storage, now: () => string) {
       put: (recipient: StoredRecipient) => write(`recipient:${recipient.id}`, recipient),
       all: () => all<StoredRecipient>('recipient:'),
       delete: (id: string) => storage.providerState.delete(PROVIDER, `recipient:${id}`),
+    },
+    groups: {
+      get: (id: string) => read<StoredRecipientGroup>(`group:${id}`),
+      put: (group: StoredRecipientGroup) => write(`group:${group.id}`, group),
+      all: () => all<StoredRecipientGroup>('group:'),
+    },
+    batches: {
+      get: (id: string) => read<StoredBatch>(`batch:${id}`),
+      put: (batch: StoredBatch) => write(`batch:${batch.id}`, batch),
+      all: () => all<StoredBatch>('batch:'),
+    },
+    imports: {
+      get: (id: string) => read<StoredImport>(`import:${id}`),
+      put: (row: StoredImport) => write(`import:${row.id}`, row),
+      all: () => all<StoredImport>('import:'),
     },
     quotes: {
       get: (id: string) => read<StoredQuote>(`quote:${id}`),

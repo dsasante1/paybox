@@ -324,6 +324,7 @@ export async function buildApp(context: PayboxContext): Promise<FastifyInstance>
           baseUrl: context.baseUrl,
           basePath: '/quiddpay',
           allowAnyKey: context.config.security.allowAnyKey,
+          cashDeposits: context.config.providers.quiddpay?.cashDeposits === true,
         });
       },
       { prefix: '/quiddpay' },

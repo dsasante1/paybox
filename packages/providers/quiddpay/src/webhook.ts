@@ -138,6 +138,13 @@ export class QuiddpayWebhookFormatter implements WebhookFormatter {
    * an after-the-fact correction.
    */
   #payoutEvent(event: PayboxEvent, transfer: Transfer): FormattedWebhook | null {
+    // A return that leaves the payout paid is a part return: "The payout
+    // stays paid until its full principal is returned."
+    if (event.type === 'transfer.reversed' && event.currentStatus !== 'reversed') {
+      return this.#envelope('payout.partially_returned', event.id, {
+        payout: serializeWebhookPayout(transfer, { outcome: returnOutcome(event, transfer) }),
+      });
+    }
     const eventType = {
       'transfer.created': 'payout.requested',
       'transfer.pending': 'payout.requested',
@@ -152,7 +159,12 @@ export class QuiddpayWebhookFormatter implements WebhookFormatter {
     // Quid states these carry no session and no `client_reference`. The
     // omission is the contract, so `serializeWebhookPayout` is a narrower
     // shape than the payout object the API returns rather than the same one.
-    return this.#envelope(eventType, event.id, { payout: serializeWebhookPayout(transfer) });
+    return this.#envelope(eventType, event.id, {
+      payout: serializeWebhookPayout(
+        transfer,
+        eventType === 'payout.returned' ? { outcome: returnOutcome(event, transfer) } : null,
+      ),
+    });
   }
 
   /** `MerchantWebhookEvent`, plus the two headers that repeat its id and type. */
@@ -184,6 +196,26 @@ export class QuiddpayWebhookFormatter implements WebhookFormatter {
   sign(rawBody: string, secret: string, context: SigningContext): Record<string, string> {
     return quiddpaySignatureHeaders(rawBody, secret, context.timestamp);
   }
+}
+
+/**
+ * The `outcome` of one return. Quid types it as an open object and publishes
+ * no example, so these keys are paybox's: what this return gave back.
+ */
+function returnOutcome(event: PayboxEvent, transfer: Transfer): Record<string, unknown> {
+  const fee = typeof transfer.metadata.fee_minor === 'number' ? transfer.metadata.fee_minor : 0;
+  const partial = event.currentStatus !== 'reversed';
+  // A full return gives back what the part returns left, which the row
+  // still records: nothing changes `amountReversed` after the payout ends.
+  const principal = partial
+    ? Number(event.data.reversed_amount ?? 0)
+    : transfer.amount - transfer.amountReversed;
+  return {
+    type: partial ? 'partial_return' : 'full_return',
+    returned_principal_minor: principal,
+    returned_fee_minor: partial ? 0 : fee,
+    return_reference: typeof transfer.metadata.return_reference === 'string' ? transfer.metadata.return_reference : '',
+  };
 }
 
 /** Exported for the status test; keeps the session mapping in one place. */

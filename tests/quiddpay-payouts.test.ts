@@ -46,6 +46,9 @@ const get = (url: string) =>
 const del = (url: string) =>
   app.inject({ method: 'DELETE', url, headers: { authorization: `Bearer ${key()}` } });
 
+const patch = (url: string, body: unknown) =>
+  app.inject({ method: 'PATCH', url, headers: auth(), payload: body as object });
+
 const advance = (value: string) =>
   app.inject({ method: 'POST', url: '/api/time', payload: { action: 'advance', value } });
 
@@ -153,12 +156,118 @@ describe('recipients', () => {
     expect((await get(`${API}/payouts/recipients`)).json().total).toBe(2);
   });
 
-  it('lists, fetches and deletes', async () => {
+  it('answers with the recipient detail Quid publishes', async () => {
+    const { status, body: recipient } = await bankRecipient();
+
+    expect(status).toBe(201);
+    // `PayoutRecipientDetail`, docs.quiddpayments.com/openapi.json, read 2026-12-04.
+    expect(recipient).toMatchObject({
+      purpose: 'recipient',
+      verification_required: false,
+      payout_method_enabled: true,
+      category: 'other',
+      groups: [],
+      recipient_reference: '',
+    });
+  });
+
+  it('archives on delete, keeping the record, and refuses to pay it again', async () => {
     const { body: recipient } = await bankRecipient();
 
     expect((await get(`${API}/payouts/recipients/${recipient.id}`)).json().id).toBe(recipient.id);
     expect((await del(`${API}/payouts/recipients/${recipient.id}`)).statusCode).toBe(204);
-    expect((await get(`${API}/payouts/recipients/${recipient.id}`)).statusCode).toBe(404);
+    // "Repeating the call returns 204."
+    expect((await del(`${API}/payouts/recipients/${recipient.id}`)).statusCode).toBe(204);
+
+    // "The record and its payout history stay."
+    const archived = await get(`${API}/payouts/recipients/${recipient.id}`);
+    expect(archived.statusCode).toBe(200);
+    expect(archived.json().status).toBe('inactive');
+
+    const payout = await post(`${API}/payouts`, {
+      recipient_id: recipient.id,
+      amount_minor: 5_000,
+      client_reference: 'PO-ARCHIVED',
+    });
+    expect(payout.statusCode).toBe(409);
+    expect(payout.json().error.code).toBe('RECIPIENT_UNAVAILABLE');
+  });
+
+  it('archives with POST for clients that cannot send DELETE', async () => {
+    const { body: recipient } = await bankRecipient();
+
+    const first = await post(`${API}/payouts/recipients/${recipient.id}/archive`);
+    expect(first.statusCode).toBe(200);
+    expect(first.json().status).toBe('inactive');
+    // "Repeating the call returns the inactive recipient."
+    const again = await post(`${API}/payouts/recipients/${recipient.id}/archive`);
+    expect(again.statusCode).toBe(200);
+    expect(again.json().id).toBe(recipient.id);
+  });
+
+  it('changes only the category, and refuses payment details', async () => {
+    const { body: recipient } = await bankRecipient();
+
+    const updated = await patch(`${API}/payouts/recipients/${recipient.id}`, {
+      category: 'supplier',
+    });
+    expect(updated.statusCode).toBe(200);
+    expect(updated.json().category).toBe('supplier');
+
+    const details = await patch(`${API}/payouts/recipients/${recipient.id}`, {
+      account_number: '9999999999',
+    });
+    expect(details.statusCode).toBe(400);
+  });
+
+  it('organises recipients into groups without touching payment details', async () => {
+    const created = await post(`${API}/payouts/recipient-groups`, {
+      name: 'Suppliers',
+      description: 'Monthly',
+    });
+    expect(created.statusCode).toBe(201);
+    const group = created.json();
+    expect(group).toMatchObject({
+      name: 'Suppliers',
+      description: 'Monthly',
+      member_count: 0,
+      archived_at: null,
+    });
+
+    // "Names are unique among active groups, ignoring case."
+    const clash = await post(`${API}/payouts/recipient-groups`, { name: 'suppliers' });
+    expect(clash.statusCode).toBe(409);
+
+    const { body: recipient } = await bankRecipient();
+    const joined = await patch(`${API}/payouts/recipients/${recipient.id}`, {
+      group_ids: [group.id],
+    });
+    expect(joined.json().groups).toEqual([{ id: group.id, name: 'Suppliers' }]);
+
+    const listed = (await get(`${API}/payouts/recipient-groups`)).json();
+    expect(listed.results).toHaveLength(1);
+    expect(listed.results[0].member_count).toBe(1);
+
+    const renamed = await patch(`${API}/payouts/recipient-groups/${group.id}`, { name: 'Vendors' });
+    expect(renamed.json().name).toBe('Vendors');
+
+    const bogus = await patch(`${API}/payouts/recipients/${recipient.id}`, {
+      group_ids: ['not-a-group'],
+    });
+    expect(bogus.statusCode).toBe(400);
+
+    // "Archived groups leave the list and cannot take new members."
+    const archived = await post(`${API}/payouts/recipient-groups/${group.id}/archive`);
+    expect(archived.json().archived_at).toBe('2026-06-14T12:00:00.000Z');
+    expect((await post(`${API}/payouts/recipient-groups/${group.id}/archive`)).statusCode).toBe(200);
+    expect((await get(`${API}/payouts/recipient-groups`)).json().results).toEqual([]);
+    expect(
+      (await patch(`${API}/payouts/recipient-groups/${group.id}`, { name: 'Again' })).statusCode,
+    ).toBe(409);
+    const { body: other } = await walletRecipient();
+    expect(
+      (await patch(`${API}/payouts/recipients/${other.id}`, { group_ids: [group.id] })).statusCode,
+    ).toBe(400);
   });
 
   it('answers a missing record with detail, not a coded envelope', async () => {
@@ -168,6 +277,28 @@ describe('recipients', () => {
     expect(response.statusCode).toBe(404);
     expect(response.json().detail).toContain('rcp_nope');
     expect(response.json().error).toBeUndefined();
+  });
+});
+
+describe('pricing', () => {
+  it('describes the same schedule the quote charges', async () => {
+    const pricing = (await get(`${API}/payouts/pricing`)).json();
+    expect(pricing).toMatchObject({
+      environment: 'test',
+      currency: 'GHS',
+      fee_bearer: 'business',
+      rounding: 'half_up',
+    });
+    const bank = pricing.prices.find((price: { rail: string }) => price.rail === 'bank');
+    const momo = pricing.prices.find((price: { rail: string }) => price.rail === 'momo');
+    expect(bank).toMatchObject({ pricing_type: 'flat', fixed_minor: 250, percent_bps: 0, cap_minor: null });
+    expect(momo.fixed_minor).toBe(100);
+
+    const { body: recipient } = await bankRecipient();
+    const quote = (
+      await post(`${API}/payouts/quote`, { recipient_id: recipient.id, amount_minor: 25_000 })
+    ).json();
+    expect(quote.fee_minor).toBe(bank.fixed_minor);
   });
 });
 
@@ -300,7 +431,7 @@ describe('reading payouts back', () => {
     expect(filtered.payouts[0].client_reference).toBe('PO-B');
   });
 
-  it('serves a real PDF receipt and its evidence', async () => {
+  it('serves the payment confirmation at its path and the older one', async () => {
     const { body: recipient } = await bankRecipient();
     const payout = (
       await post(`${API}/payouts`, {
@@ -310,19 +441,34 @@ describe('reading payouts back', () => {
       })
     ).json();
 
-    const receipt = await get(`${API}/payouts/${payout.id}/receipt`);
-    expect(receipt.statusCode).toBe(200);
-    expect(receipt.headers['content-type']).toContain('application/pdf');
+    expect(payout.confirmation_available).toBe(true);
+    expect(payout.paid_at).toBe('2026-06-14T12:00:00.000Z');
+    expect(payout).toMatchObject({
+      returned_at: null,
+      returned_principal_minor: 0,
+      returned_fee_minor: 0,
+      return_status: '',
+    });
+    // Dropped from Quid's document by 2026-12-04.
+    expect(payout.evidence).toBeUndefined();
+
+    const confirmation = await get(`${API}/payouts/${payout.id}/confirmation`);
+    expect(confirmation.statusCode).toBe(200);
+    expect(confirmation.headers['content-type']).toContain('application/pdf');
     // Real bytes, not JSON: code that writes the file or checks the magic
     // number works here exactly as it would in production.
-    expect(receipt.rawPayload.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(confirmation.rawPayload.subarray(0, 5).toString()).toBe('%PDF-');
+    const number = confirmation.headers['quid-confirmation-number'];
+    expect(number).toBeTruthy();
 
-    const evidenceId = payout.evidence[0].id;
-    const evidence = await get(`${API}/payouts/${payout.id}/evidence/${evidenceId}`);
-    expect(evidence.statusCode).toBe(200);
-    expect(evidence.rawPayload.subarray(0, 5).toString()).toBe('%PDF-');
+    // "/receipt is the older path for the same file."
+    const receipt = await get(`${API}/payouts/${payout.id}/receipt`);
+    expect(receipt.statusCode).toBe(200);
+    expect(receipt.headers['quid-confirmation-number']).toBe(number);
 
-    expect((await get(`${API}/payouts/${payout.id}/evidence/ev_nope`)).statusCode).toBe(404);
+    expect(
+      (await get(`${API}/payouts/${payout.id}/evidence/ev_${payout.id}`)).statusCode,
+    ).toBe(404);
   });
 
   it('refuses to cancel a payout that has already paid', async () => {
@@ -380,5 +526,161 @@ describe('payout webhooks', () => {
     // Quid states payout events carry no session and no client_reference.
     expect(paid.data.session).toBeUndefined();
     expect(paid.data.payout.client_reference).toBeUndefined();
+  });
+});
+
+/**
+ * Returns. Quid's payouts page (read 2026-12-26): "payout.partially_returned
+ * identifies a partial return. The payout stays paid until its full principal
+ * is returned … payout.returned identifies a full return … A repeated
+ * economic reference creates no second credit." The return itself is the
+ * rail's, so paybox drives it with an emulator-only route.
+ */
+describe('payout returns', () => {
+  async function paidPayout() {
+    await app.inject({
+      method: 'POST',
+      url: '/api/webhooks/endpoints',
+      payload: { url: 'https://merchant.example.com/hook', provider: 'quiddpay', eventTypes: [] },
+    });
+    const { body: recipient } = await bankRecipient();
+    const created = await post(`${API}/payouts`, {
+      recipient_id: recipient.id,
+      amount_minor: 10_000,
+      client_reference: 'PO-RET',
+    });
+    expect(created.json().status).toBe('paid');
+    return created.json().id as string;
+  }
+
+  const available = async () => (await get(`${API}/payouts/balance`)).json();
+  const events = (type: string) =>
+    transport.sent
+      .filter((request) => request.headers['x-payment-platform-event-type'] === type)
+      .map((request) => JSON.parse(request.body));
+
+  it('returns in part, keeps the payout paid, and completes with payout.returned', async () => {
+    const id = await paidPayout();
+    const before = await available();
+
+    const part = await post(`/quiddpay/paybox/payouts/${id}/return`, {
+      amount_minor: 4_000,
+      return_reference: 'RET-1',
+    });
+    expect(part.statusCode).toBe(200);
+    expect(part.json()).toMatchObject({
+      status: 'paid',
+      returned_at: null,
+      returned_principal_minor: 4_000,
+      returned_fee_minor: 0,
+      return_status: 'partial',
+    });
+
+    // The same economic reference credits nothing twice.
+    const again = await post(`/quiddpay/paybox/payouts/${id}/return`, {
+      amount_minor: 4_000,
+      return_reference: 'RET-1',
+    });
+    expect(again.json().returned_principal_minor).toBe(4_000);
+
+    const full = await post(`/quiddpay/paybox/payouts/${id}/return`, { return_reference: 'RET-2' });
+    expect(full.json()).toMatchObject({
+      status: 'returned',
+      returned_principal_minor: 10_000,
+      returned_fee_minor: 250,
+      return_status: 'full',
+    });
+    expect(full.json().returned_at).not.toBeNull();
+
+    // Principal and fee are back, once.
+    const after = await available();
+    const field = Object.keys(before).find((k) => typeof before[k] === 'number' && /available/.test(k))!;
+    expect(after[field] - before[field]).toBe(10_250);
+
+    await advance('30s');
+    const [partial] = events('payout.partially_returned');
+    expect(partial.data.payout).toMatchObject({
+      status: 'paid',
+      returned_principal_minor: 4_000,
+      return_status: 'partial',
+      return_reference: 'RET-1',
+      outcome: { type: 'partial_return', returned_principal_minor: 4_000, returned_fee_minor: 0, return_reference: 'RET-1' },
+    });
+    expect(events('payout.partially_returned')).toHaveLength(1);
+    const [returned] = events('payout.returned');
+    expect(returned.data.payout).toMatchObject({
+      status: 'returned',
+      returned_principal_minor: 10_000,
+      returned_fee_minor: 250,
+      return_status: 'full',
+      outcome: { type: 'full_return', returned_principal_minor: 6_000, returned_fee_minor: 250 },
+    });
+    // The other payout events carry no return fields, as in Quid's example.
+    expect(events('payout.paid')[0].data.payout.return_status).toBeUndefined();
+  });
+
+  it('refuses more than is outstanding, and a payout that is not paid', async () => {
+    const id = await paidPayout();
+    const tooMuch = await post(`/quiddpay/paybox/payouts/${id}/return`, { amount_minor: 10_001 });
+    expect(tooMuch.statusCode).toBe(400);
+    await post(`/quiddpay/paybox/payouts/${id}/return`, {});
+    expect((await post(`/quiddpay/paybox/payouts/${id}/return`, {})).statusCode).toBe(409);
+  });
+});
+
+describe('payout returns: a failed return keeps its reference usable', () => {
+  it('lets the same return_reference credit after the engine failed the first try', async () => {
+    const { body: recipient } = await bankRecipient();
+    const id = (await post(`${API}/payouts`, { recipient_id: recipient.id, amount_minor: 10_000, client_reference: 'PO-RET-2' })).json().id;
+
+    // The return fails inside the engine, after the route's own checks passed.
+    const engine = context.engine as unknown as { reverseTransfer: (...args: unknown[]) => Promise<unknown> };
+    const real = engine.reverseTransfer.bind(context.engine);
+    engine.reverseTransfer = async () => {
+      engine.reverseTransfer = real;
+      throw new Error('simulated engine failure');
+    };
+    const failedTry = await post(`/quiddpay/paybox/payouts/${id}/return`, { amount_minor: 2_000, return_reference: 'RET-X' });
+    expect(failedTry.statusCode).toBeGreaterThanOrEqual(400);
+
+    const retried = await post(`/quiddpay/paybox/payouts/${id}/return`, { amount_minor: 2_000, return_reference: 'RET-X' });
+    expect(retried.json()).toMatchObject({ returned_principal_minor: 2_000, return_status: 'partial' });
+  });
+
+  it('credits two identical concurrent returns once', async () => {
+    const { body: recipient } = await bankRecipient();
+    const id = (await post(`${API}/payouts`, { recipient_id: recipient.id, amount_minor: 10_000, client_reference: 'PO-RET-3' })).json().id;
+    const before = await context.engine.getBalance('quiddpay', 'GHS');
+    // Hold each return inside the engine long enough for the other request to
+    // reach its reference check: the window the lock closes.
+    const engine = context.engine as unknown as { reverseTransfer: (...args: unknown[]) => Promise<unknown> };
+    const real = engine.reverseTransfer.bind(context.engine);
+    engine.reverseTransfer = async (...args: unknown[]) => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return real(...args);
+    };
+    const [a, b] = await Promise.all([
+      post(`/quiddpay/paybox/payouts/${id}/return`, { amount_minor: 3_000, return_reference: 'RET-RACE' }),
+      post(`/quiddpay/paybox/payouts/${id}/return`, { amount_minor: 3_000, return_reference: 'RET-RACE' }),
+    ]);
+    expect(a.statusCode).toBe(200);
+    expect(b.statusCode).toBe(200);
+    expect((await context.engine.getBalance('quiddpay', 'GHS')) - before).toBe(3_000);
+    expect(b.json().returned_principal_minor).toBe(3_000);
+  });
+
+  it('leaves the payout reference alone when the engine refuses the return', async () => {
+    const { body: recipient } = await bankRecipient();
+    const id = (await post(`${API}/payouts`, { recipient_id: recipient.id, amount_minor: 10_000, client_reference: 'PO-RET-4' })).json().id;
+    const engine = context.engine as unknown as { reverseTransfer: (...args: unknown[]) => Promise<unknown> };
+    const real = engine.reverseTransfer.bind(context.engine);
+    engine.reverseTransfer = async () => {
+      engine.reverseTransfer = real;
+      throw new Error('simulated engine failure');
+    };
+    const refused = await post(`/quiddpay/paybox/payouts/${id}/return`, { amount_minor: 2_000, return_reference: 'RET-NEVER' });
+    expect(refused.statusCode).toBeGreaterThanOrEqual(400);
+    const transfer = (await context.storage.transfers.list({ limit: 100 })).items.find((row) => row.metadata.client_reference === 'PO-RET-4');
+    expect(transfer!.metadata.return_reference).toBe('');
   });
 });

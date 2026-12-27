@@ -12,8 +12,11 @@ import { assertQuiddpayCredentials } from './auth.js';
 import { fail, toQuiddpayError } from './errors.js';
 import { renderQuiddpayCheckout, renderQuiddpayResult } from './checkout.js';
 import { renderPdf } from './pdf.js';
+import { registerPayoutBatches } from './batches.js';
+import { PAYOUTS_LOCK, withLock } from './locks.js';
 import {
-  BRANCH_PAYMENT_METHODS,
+  DEPOSIT_BRANCHES,
+  optionUuid,
   CASH_INSTRUMENTS,
   CASH_SLIP_TTL_MS,
   GHANA_BANKS,
@@ -31,7 +34,12 @@ import {
   phoneLast4,
   type QuiddpayRail,
 } from './rails.js';
-import { quiddpayState, type StoredAttempt, type StoredRecipient } from './state.js';
+import {
+  quiddpayState,
+  type StoredAttempt,
+  type StoredRecipient,
+  type StoredRecipientGroup,
+} from './state.js';
 import {
   ENVIRONMENT,
   MERCHANT_NAME,
@@ -44,19 +52,25 @@ import {
   serializePayoutQuote,
   serializePublicSession,
   serializeReceipt,
-  serializeRecipient,
+  serializeGroup,
+  serializeRecipientDetail,
   serializeSession,
+  type PayoutMilestones,
 } from './serializers.js';
-import { isFinalized, toQuiddpaySessionStatus } from './status.js';
+import { isFinalized, toQuiddpayPayoutStatus, toQuiddpaySessionStatus } from './status.js';
 import { TEST_ATTEMPT_KEY, TEST_OUTCOME_KEY, TEST_RAIL_KEY } from './webhook.js';
 import {
   authorizeAttemptSchema,
   cancelPayoutSchema,
+  returnPayoutSchema,
   cashSlipSchema,
   checkoutPaySchema,
   createPayoutSchema,
   createSessionSchema,
   invoiceLinesSchema,
+  createGroupSchema,
+  updateGroupSchema,
+  updateRecipientSchema,
   listQuerySchema,
   payoutQuoteSchema,
   receiptEmailSchema,
@@ -76,6 +90,12 @@ export interface QuiddpayPluginOptions {
   baseUrl: string;
   basePath: string;
   allowAnyKey?: boolean;
+  /**
+   * Whether branch cash deposit is switched on. Quid's platform has it off
+   * ("Cash deposit is not available", llms.txt, read 2026-12-04), so it is off
+   * here by default; turn it on to exercise the slip flow anyway.
+   */
+  cashDeposits?: boolean;
 }
 
 const PROVIDER = 'quiddpay' as const;
@@ -113,6 +133,18 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
 ) => {
   const { engine, simulator, storage, clock, ids } = options;
   const state = quiddpayState(storage, () => clock.nowISO());
+
+  /**
+   * The rails a session offers. Cash is dropped unless switched on: Quid says
+   * "Cash listed with another rail is dropped. A request for cash only returns
+   * RAIL_UNAVAILABLE."
+   */
+  const allowedRails: readonly QuiddpayRail[] = options.cashDeposits
+    ? QUIDDPAY_RAILS
+    : QUIDDPAY_RAILS.filter((rail) => rail !== 'cash');
+
+  const cashUnavailable = () =>
+    fail('invalid_state_transition', 'RAIL_UNAVAILABLE', 'Cash payments are not available.');
 
   fastify.setErrorHandler((error, _request, reply) => {
     const mapped = toQuiddpayError(error);
@@ -441,10 +473,29 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
    */
   fastify.get(`${API}/checkout/options`, async (_request, reply) =>
     reply.send({
-      payment_rails: QUIDDPAY_RAILS.map((rail) => ({ value: rail, label: railLabel(rail) })),
-      cash_instruments: CASH_INSTRUMENTS.map((instrument) => ({ ...instrument })),
-      branch_payment_methods: BRANCH_PAYMENT_METHODS.map((branch) => ({ ...branch })),
-      banks: GHANA_BANKS.map((bank) => ({ ...bank })),
+      payment_rails: allowedRails.map((rail) => ({ value: rail, label: railLabel(rail) })),
+      cash_instruments: options.cashDeposits
+        ? CASH_INSTRUMENTS.map((instrument) => ({ ...instrument }))
+        : [],
+      // Value/label choices, like the two lists above. Paying at a branch is
+      // cash deposit, so the list is empty while cash is off.
+      branch_payment_methods: options.cashDeposits
+        ? CASH_INSTRUMENTS.map((instrument) => ({ ...instrument }))
+        : [],
+      // `{ id, name, code, branches }`. `code` is the bank id the rest of the
+      // API takes (`sender.bank_id`); `id` is the UUID Quid types it as.
+      banks: GHANA_BANKS.map((bank) => ({
+        id: optionUuid(bank.id),
+        name: bank.display_name,
+        code: bank.id,
+        branches: options.cashDeposits
+          ? DEPOSIT_BRANCHES.map((branch) => ({
+              id: optionUuid(`${bank.id}:${branch.id}`),
+              name: branch.name,
+              code: branch.code,
+            }))
+          : [],
+      })),
     }),
   );
 
@@ -455,6 +506,8 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
       const rail = await paidRail(payment);
       return reply.send(
         serializePublicSession(payment, await customerFor(payment), {
+          allowedRails,
+          receiptEmailAvailable: (await emailStatus(payment)) !== 'not_available',
           paidRail: rail,
           receipt: rail
             ? serializeReceipt(payment, { rail, emailStatus: await emailStatus(payment) })
@@ -467,7 +520,7 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
   fastify.get<{ Params: { reference: string } }>(
     `${API}/checkout/sessions/:reference/quote`,
     async (request, reply) =>
-      reply.send(serializeCheckoutQuote(await loadSession(request.params.reference))),
+      reply.send(serializeCheckoutQuote(await loadSession(request.params.reference), allowedRails)),
   );
 
   fastify.get<{ Params: { reference: string } }>(
@@ -575,6 +628,7 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
       const payment = await loadSession(request.params.reference);
       const body = startAttemptSchema.parse(request.body);
       assertPayable(payment);
+      if (!allowedRails.includes(body.rail)) throw cashUnavailable();
 
       if (body.amount_minor !== undefined && body.amount_minor !== payment.amount) {
         throw fail(
@@ -698,7 +752,7 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
         slip_token: slip.token,
         reference: slip.reference,
         expires_at: slip.expiresAt,
-        branches: BRANCH_PAYMENT_METHODS.map((branch) => ({ ...branch })),
+        branches: DEPOSIT_BRANCHES.map((branch) => ({ ...branch })),
         message: 'Take this slip to a branch. The session stays pending until a teller confirms.',
       };
     }
@@ -821,6 +875,10 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
   /* ------------------------------ cash slips ------------------------------ */
 
   fastify.post(`${API}/checkout/cash-slips`, async (request, reply) => {
+    // "Cash payments are not available while the platform has cash turned
+    // off: this endpoint then returns 409 with RAIL_UNAVAILABLE and issues or
+    // replays no slip." Checked before the body, so nothing is minted.
+    if (!options.cashDeposits) throw cashUnavailable();
     const body = cashSlipSchema.parse(request.body);
     const payment = await loadSession(body.session_id);
     assertPayable(payment);
@@ -1072,6 +1130,168 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
     });
   });
 
+  /* --------------------------- recipient groups --------------------------- */
+
+  async function activeGroups(): Promise<StoredRecipientGroup[]> {
+    return (await state.groups.all()).filter((group) => group.archivedAt === null);
+  }
+
+  async function recipientDetail(recipient: StoredRecipient): Promise<Record<string, unknown>> {
+    return serializeRecipientDetail(recipient, await activeGroups());
+  }
+
+  /** "Every group must be active in this merchant and environment." */
+  async function assertActiveGroups(ids: readonly string[]): Promise<string[]> {
+    const active = new Set((await activeGroups()).map((group) => group.id));
+    const unknown = ids.filter((id) => !active.has(id));
+    if (unknown.length > 0) {
+      throw fail(
+        'validation_failed',
+        'INVALID_ARGUMENT',
+        `Not an active recipient group: ${unknown.join(', ')}.`,
+      );
+    }
+    return [...new Set(ids)];
+  }
+
+  /** The memberships worth keeping across a replace: groups now archived. */
+  async function keepArchived(groupIds: readonly string[]): Promise<string[]> {
+    const archived = new Set(
+      (await state.groups.all()).filter((group) => group.archivedAt !== null).map((group) => group.id),
+    );
+    return groupIds.filter((id) => archived.has(id));
+  }
+
+  async function memberCount(groupId: string): Promise<number> {
+    return (await state.recipients.all()).filter(
+      (recipient) => recipient.status !== 'inactive' && (recipient.groupIds ?? []).includes(groupId),
+    ).length;
+  }
+
+  async function loadGroup(id: string): Promise<StoredRecipientGroup> {
+    const group = await state.groups.get(id);
+    if (!group) throw new PayboxError('not_found', `No recipient group found for "${id}".`);
+    return group;
+  }
+
+  /** "Names are unique among active groups, ignoring case." */
+  async function assertUniqueGroupName(name: string, except?: string): Promise<void> {
+    const clash = (await activeGroups()).find(
+      (group) => group.id !== except && group.name.toLowerCase() === name.toLowerCase(),
+    );
+    if (clash) {
+      throw fail(
+        'duplicate_reference',
+        'REFERENCE_CONFLICT',
+        `An active recipient group is already named "${clash.name}".`,
+      );
+    }
+  }
+
+  /**
+   * Recipient groups (docs.quiddpayments.com/openapi.json, read 2026-12-04).
+   * "Groups organise recipients in one merchant and environment. They never
+   * change payment details." Recipients join through `group_ids` on the
+   * recipient routes, not here.
+   */
+  fastify.get(`${API}/payouts/recipient-groups`, async (request, reply) => {
+    authenticate(request);
+    // "Returns active groups ordered by name. This list is not paginated."
+    const groups = (await activeGroups()).sort(
+      (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id),
+    );
+    return reply.send({
+      results: await Promise.all(
+        groups.map(async (group) => serializeGroup(group, await memberCount(group.id))),
+      ),
+    });
+  });
+
+  fastify.post(`${API}/payouts/recipient-groups`, async (request, reply) => {
+    authenticate(request);
+    const body = createGroupSchema.parse(request.body ?? {});
+    await assertUniqueGroupName(body.name);
+    const group: StoredRecipientGroup = {
+      id: optionUuid(`group:${ids.token(16)}`),
+      name: body.name,
+      description: body.description ?? '',
+      createdAt: clock.nowISO(),
+      archivedAt: null,
+    };
+    await state.groups.put(group);
+    return reply.status(201).send(serializeGroup(group, 0));
+  });
+
+  fastify.patch<{ Params: { groupId: string } }>(
+    `${API}/payouts/recipient-groups/:groupId`,
+    async (request, reply) => {
+      authenticate(request);
+      const body = updateGroupSchema.parse(request.body ?? {});
+      const group = await loadGroup(request.params.groupId);
+      // "An archived group cannot be changed."
+      if (group.archivedAt !== null) {
+        throw fail(
+          'invalid_state_transition',
+          'MANUAL_PAYOUT_CONFLICT',
+          'An archived recipient group cannot be changed.',
+        );
+      }
+      if (body.name !== undefined) await assertUniqueGroupName(body.name, group.id);
+      const updated: StoredRecipientGroup = {
+        ...group,
+        ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.description !== undefined ? { description: body.description } : {}),
+      };
+      await state.groups.put(updated);
+      return reply.send(serializeGroup(updated, await memberCount(updated.id)));
+    },
+  );
+
+  /**
+   * "Archived groups leave the list and cannot take new members. Members keep
+   * their history. Repeating the request returns the archived group."
+   */
+  fastify.post<{ Params: { groupId: string } }>(
+    `${API}/payouts/recipient-groups/:groupId/archive`,
+    async (request, reply) => {
+      authenticate(request);
+      const group = await loadGroup(request.params.groupId);
+      const archived =
+        group.archivedAt !== null ? group : { ...group, archivedAt: clock.nowISO() };
+      if (archived !== group) await state.groups.put(archived);
+      return reply.send(serializeGroup(archived, await memberCount(archived.id)));
+    },
+  );
+
+  /**
+   * `GET /payouts/pricing`: what each payout costs, per recipient type.
+   *
+   * Describes paybox's own schedule (`payoutFee` in rails.ts), so it always
+   * agrees with `POST /payouts/quote` and with the fee a payout is charged.
+   * Quid publishes the shape, not its prices; "Test uses the same prices as
+   * Live", and here both are paybox's.
+   */
+  fastify.get(`${API}/payouts/pricing`, async (request, reply) => {
+    authenticate(request);
+    const price = (rail: 'bank' | 'momo', label: string) => ({
+      rail,
+      pricing_type: 'flat',
+      fixed_minor: payoutFee(rail),
+      percent_bps: 0,
+      cap_minor: null,
+      description: `${label}: a flat fee per payout (paybox's test schedule).`,
+      custom: false,
+    });
+    return reply.send({
+      environment: ENVIRONMENT,
+      currency: QUIDDPAY_CURRENCY,
+      // "You pay the fee on top of the amount; the recipient gets the full amount."
+      fee_bearer: 'business',
+      rounding: 'half_up',
+      prices: [price('bank', 'Bank account'), price('momo', 'Mobile Money')],
+    });
+  });
+
   /**
    * Save a payout recipient.
    *
@@ -1116,11 +1336,13 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
       rejectionReason: '',
       channelId: body.account_type === 'momo' ? 'ch_momo_ghs' : 'ch_bank_ghs',
       customerId: body.customer_id ?? '',
+      category: body.category ?? 'other',
+      groupIds: await assertActiveGroups(body.group_ids ?? []),
       createdAt: clock.nowISO(),
     };
 
     await state.recipients.put(recipient);
-    return reply.status(201).send(serializeRecipient(recipient));
+    return reply.status(201).send(await recipientDetail(recipient));
   });
 
   fastify.get(`${API}/payouts/recipients`, async (request, reply) => {
@@ -1131,8 +1353,11 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
     );
     const page = query.page ?? 1;
     const limit = query.limit ?? 25;
+    const groups = await activeGroups();
     return reply.send({
-      recipients: all.slice((page - 1) * limit, page * limit).map(serializeRecipient),
+      recipients: all
+        .slice((page - 1) * limit, page * limit)
+        .map((recipient) => serializeRecipientDetail(recipient, groups)),
       page,
       limit,
       total: all.length,
@@ -1143,17 +1368,95 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
     `${API}/payouts/recipients/:recipientId`,
     async (request, reply) => {
       authenticate(request);
-      return reply.send(serializeRecipient(await loadRecipient(request.params.recipientId)));
+      return reply.send(await recipientDetail(await loadRecipient(request.params.recipientId)));
     },
   );
 
+  /**
+   * `PATCH /payouts/recipients/{id}`: "Changes only category and group_ids."
+   * An inactive recipient cannot be changed.
+   */
+  fastify.patch<{ Params: { recipientId: string } }>(
+    `${API}/payouts/recipients/:recipientId`,
+    async (request, reply) => {
+      authenticate(request);
+      const body = updateRecipientSchema.parse(request.body ?? {});
+      const recipient = await loadRecipient(request.params.recipientId);
+      if (recipient.status === 'inactive') {
+        throw fail(
+          'invalid_state_transition',
+          'RECIPIENT_UNAVAILABLE',
+          'An inactive recipient cannot be changed.',
+        );
+      }
+      // "group_ids replaces this recipient's active groups. Archived groups
+      // keep their history."
+      const updated: StoredRecipient = {
+        ...recipient,
+        ...(body.category ? { category: body.category } : {}),
+        ...(body.group_ids !== undefined
+          ? {
+              groupIds: [
+                ...new Set([
+                  ...(await keepArchived(recipient.groupIds ?? [])),
+                  ...(await assertActiveGroups(body.group_ids)),
+                ]),
+              ],
+            }
+          : {}),
+      };
+      await state.recipients.put(updated);
+      return reply.send(await recipientDetail(updated));
+    },
+  );
+
+  /**
+   * Archive a recipient. Quid made deletion a soft one: "its status becomes
+   * inactive and it cannot be paid again. The record and its payout history
+   * stay." Refused while a payout to it is still in flight.
+   */
+  async function archiveRecipient(id: string): Promise<StoredRecipient> {
+    const recipient = await loadRecipient(id);
+    if (recipient.status === 'inactive') return recipient;
+    const open = (await listPayouts()).some(
+      (transfer) =>
+        transfer.metadata.recipient_id === id &&
+        (transfer.status === 'pending' || transfer.status === 'processing'),
+    );
+    if (open) {
+      throw fail(
+        'invalid_state_transition',
+        'RECIPIENT_HAS_OPEN_PAYOUTS',
+        'A payout to this recipient is still requested or processing.',
+      );
+    }
+    const archived: StoredRecipient = { ...recipient, status: 'inactive' };
+    await state.recipients.put(archived);
+    return archived;
+  }
+
+  /** "Repeating the call returns 204." */
   fastify.delete<{ Params: { recipientId: string } }>(
     `${API}/payouts/recipients/:recipientId`,
     async (request, reply) => {
       authenticate(request);
-      await loadRecipient(request.params.recipientId);
-      await state.recipients.delete(request.params.recipientId);
+      await archiveRecipient(request.params.recipientId);
       return reply.status(204).send();
+    },
+  );
+
+  /**
+   * The same as DELETE, "as a POST for clients that do not send DELETE".
+   * Answers 200 with the recipient; "Repeating the call returns the inactive
+   * recipient."
+   */
+  fastify.post<{ Params: { recipientId: string } }>(
+    `${API}/payouts/recipients/:recipientId/archive`,
+    async (request, reply) => {
+      authenticate(request);
+      return reply.send(
+        await recipientDetail(await archiveRecipient(request.params.recipientId)),
+      );
     },
   );
 
@@ -1178,7 +1481,7 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
         rejectionReason: '',
       };
       await state.recipients.put(verified);
-      return reply.send(serializeRecipient(verified));
+      return reply.send(await recipientDetail(verified));
     },
   );
 
@@ -1216,11 +1519,18 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
    * transfer is created and settled in one call, which queues `payout.requested`
    * and `payout.paid` for asynchronous delivery.
    */
-  fastify.post(`${API}/payouts`, async (request, reply) => {
+  fastify.post(`${API}/payouts`, async (request, reply) => withLock(PAYOUTS_LOCK, async () => {
     authenticate(request);
     const body = createPayoutSchema.parse(request.body);
     assertCurrency(body.currency);
     const recipient = await loadRecipient(body.recipient_id);
+    if (recipient.status === 'inactive') {
+      throw fail(
+        'invalid_state_transition',
+        'RECIPIENT_UNAVAILABLE',
+        'This recipient is archived and cannot be paid again.',
+      );
+    }
 
     const existing = (await listPayouts()).find(
       (transfer) => transfer.metadata.client_reference === body.client_reference,
@@ -1242,7 +1552,7 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
       // "Retrying an unchanged accepted payout returns its original amount and
       // fee even after pricing changes" — so the stored payout is returned as
       // it stands rather than re-priced.
-      return reply.send(serializePayout(existing, recipient));
+      return reply.send(await payoutBody(existing, recipient));
     }
 
     const feeMinor = payoutFee(recipient.accountType);
@@ -1256,33 +1566,55 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
       );
     }
 
+    const paid = await issuePayout({
+      recipient,
+      amountMinor: body.amount_minor,
+      clientReference: body.client_reference,
+      notes: body.notes ?? null,
+    });
+    return reply.status(201).send(await payoutBody(paid, recipient));
+  }));
+
+  /**
+   * Issue one Test payout: reserve, then pay at once ("Valid Test payouts
+   * return paid immediately"). Shared by `POST /payouts` and batch submission,
+   * so a batch item is exactly the payout a single call would have made.
+   */
+  async function issuePayout(input: {
+    recipient: StoredRecipient;
+    amountMinor: number;
+    clientReference: string;
+    notes: string | null;
+    metadata?: Record<string, unknown>;
+  }): Promise<Transfer> {
+    const { recipient } = input;
+    const feeMinor = payoutFee(recipient.accountType);
     const payoutId = `po_${ids.token(24)}`;
     const transfer = await engine.createTransfer({
       provider: PROVIDER,
-      amount: body.amount_minor,
+      amount: input.amountMinor,
       currency: QUIDDPAY_CURRENCY,
-      reference: body.client_reference,
+      reference: input.clientReference,
       recipientName: recipient.accountName,
       recipientAccount:
         recipient.accountType === 'bank' ? recipient.accountNumber : recipient.phone,
       recipientBankCode: recipient.accountType === 'bank' ? recipient.bankId : recipient.network,
-      reason: body.notes ?? null,
+      reason: input.notes,
       fee: feeMinor,
       status: 'pending',
       metadata: {
-        client_reference: body.client_reference,
+        client_reference: input.clientReference,
         recipient_id: recipient.id,
         payout_id: payoutId,
         fee_minor: feeMinor,
         bank_reference: `TEST-${ids.token(12).toUpperCase()}`,
         return_reference: '',
         account_type: recipient.accountType,
+        ...(input.metadata ?? {}),
       },
     });
-
-    const paid = await engine.transitionTransfer(transfer.id, 'successful');
-    return reply.status(201).send(serializePayout(paid, recipient));
-  });
+    return engine.transitionTransfer(transfer.id, 'successful');
+  }
 
   fastify.get(`${API}/payouts`, async (request, reply) => {
     authenticate(request);
@@ -1300,7 +1632,7 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
     return reply.send({
       payouts: await Promise.all(
         slice.map(async (transfer) =>
-          serializePayout(
+          payoutBody(
             transfer,
             await state.recipients.get(String(transfer.metadata.recipient_id ?? '')),
           ),
@@ -1318,7 +1650,7 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
       authenticate(request);
       const transfer = await loadPayout(request.params.payoutId);
       return reply.send(
-        serializePayout(
+        await payoutBody(
           transfer,
           await state.recipients.get(String(transfer.metadata.recipient_id ?? '')),
         ),
@@ -1344,7 +1676,7 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
       const recipient = await state.recipients.get(String(transfer.metadata.recipient_id ?? ''));
 
       if (transfer.status === 'cancelled') {
-        return reply.send(serializePayout(transfer, recipient));
+        return reply.send(await payoutBody(transfer, recipient));
       }
       if (transfer.status !== 'pending' && transfer.status !== 'processing') {
         throw fail(
@@ -1355,43 +1687,141 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
       }
 
       const cancelled = await engine.transitionTransfer(transfer.id, 'cancelled');
-      return reply.send(serializePayout(cancelled, recipient));
+      return reply.send(await payoutBody(cancelled, recipient));
     },
   );
 
-  fastify.get<{ Params: { payoutId: string } }>(
-    `${API}/payouts/:payoutId/receipt`,
-    async (request, reply) => {
+  /**
+   * Emulator-only: the rail returns a paid payout, in part or in full.
+   *
+   * Quid: "payout.partially_returned identifies a partial return. The payout
+   * stays paid until its full principal is returned … payout.returned
+   * identifies a full return … A repeated economic reference creates no
+   * second credit." A return is the rail's doing, with no API at Quid, so
+   * without this neither event could be tested locally. `amount_minor` is the
+   * principal returned now (the rest, by default); reaching the full
+   * principal makes it the full return, which releases the fee too. A part
+   * return gives back principal only: paybox returns the fee with the full
+   * return (docs/quiddpay.md).
+   */
+  fastify.post<{ Params: { payoutId: string } }>(
+    '/paybox/payouts/:payoutId/return',
+    async (request, reply) => withLock(PAYOUTS_LOCK, async () => {
       authenticate(request);
+      const body = returnPayoutSchema.parse(request.body ?? {});
       const transfer = await loadPayout(request.params.payoutId);
-      if (transfer.status !== 'successful' && transfer.status !== 'reversed') {
+      const recipient = await state.recipients.get(String(transfer.metadata.recipient_id ?? ''));
+
+      if (body.return_reference) {
+        const seen = await storage.providerState.get(PROVIDER, `return-ref:${body.return_reference}`);
+        if (seen === transfer.id) return reply.send(await payoutBody(transfer, recipient));
+        if (seen) {
+          throw fail(
+            'duplicate_reference',
+            'REFERENCE_CONFLICT',
+            `return_reference "${body.return_reference}" was used for another payout.`,
+          );
+        }
+      }
+      if (transfer.status !== 'successful') {
         throw fail(
           'invalid_state_transition',
           'MANUAL_PAYOUT_CONFLICT',
-          'A receipt is available once a payout is paid or returned.',
+          `Only a paid payout can be returned; this one is ${toQuiddpayPayoutStatus(transfer.status)}.`,
         );
       }
-      return reply
-        .type('application/pdf')
-        .header('content-disposition', `attachment; filename="${transfer.reference}.pdf"`)
-        .send(receiptPdf(transfer));
-    },
+
+      const remaining = transfer.amount - transfer.amountReversed;
+      const amount = body.amount_minor ?? remaining;
+      if (amount > remaining) {
+        throw new PayboxError(
+          'validation_failed',
+          `amount_minor ${amount} is more than the ${remaining} still outstanding.`,
+        );
+      }
+      const reference = body.return_reference ?? `TEST-RET-${transfer.reference}-${transfer.amountReversed + amount}`;
+      // Written before the engine call because the webhook it publishes reads
+      // the live row; put back if the engine refuses, so a return that never
+      // happened does not relabel the payout.
+      const previousReference = transfer.metadata.return_reference ?? '';
+      await engine.updateTransferMetadata(transfer.id, { return_reference: reference });
+      let returned: Transfer;
+      try {
+        returned =
+          amount < remaining
+            ? await engine.reverseTransfer(transfer.id, amount, { returnedByRail: true })
+            : await engine.transitionTransfer(transfer.id, 'reversed');
+      } catch (error) {
+        await engine.updateTransferMetadata(transfer.id, { return_reference: previousReference });
+        throw error;
+      }
+      // Recorded only once the money has moved: a return that failed must not
+      // leave its reference behind to swallow the retry. The check above and
+      // this write run under one lock, so two identical returns cannot both
+      // pass it.
+      if (body.return_reference) {
+        await storage.providerState.put(PROVIDER, `return-ref:${body.return_reference}`, transfer.id, clock.nowISO());
+      }
+      return reply.send(await payoutBody(returned, recipient));
+    }),
   );
 
-  fastify.get<{ Params: { payoutId: string; evidenceId: string } }>(
-    `${API}/payouts/:payoutId/evidence/:evidenceId`,
-    async (request, reply) => {
-      authenticate(request);
-      const transfer = await loadPayout(request.params.payoutId);
-      if (request.params.evidenceId !== `ev_${transfer.providerTransferId}`) {
-        throw new PayboxError('not_found', `No evidence "${request.params.evidenceId}".`);
-      }
-      return reply
-        .type('application/pdf')
-        .header('content-disposition', `attachment; filename="${transfer.reference}.pdf"`)
-        .send(receiptPdf(transfer));
-    },
-  );
+  /**
+   * When the payout was paid and returned, from the event log: the transfer
+   * row records its status, not the instant each status was reached.
+   */
+  async function payoutMilestones(transfer: Transfer): Promise<PayoutMilestones> {
+    const events = await storage.events.listByResource(transfer.id);
+    const at = (type: string) => events.find((event) => event.type === type)?.createdAt ?? null;
+    // A part return is a `transfer.reversed` that leaves the payout paid.
+    // "When the full return was recorded": only the one that ended it counts.
+    const full = events.find((event) => event.type === 'transfer.reversed' && event.currentStatus === 'reversed');
+    return { paidAt: at('transfer.successful'), returnedAt: full?.createdAt ?? null };
+  }
+
+  async function payoutBody(
+    transfer: Transfer,
+    recipient: StoredRecipient | null,
+  ): Promise<Record<string, unknown>> {
+    return serializePayout(transfer, recipient, await payoutMilestones(transfer));
+  }
+
+  /**
+   * The payment confirmation PDF, at its current path and its older one.
+   *
+   * Quid: "Available when the payout is paid, partly returned or returned; an
+   * earlier state, or a failed or cancelled payout, returns 409
+   * PAYOUT_CONFIRMATION_UNAVAILABLE", and "/receipt is the older path for the
+   * same file". The `Quid-Confirmation-Number` header carries the number,
+   * which stays the same while the payout's facts do; paybox derives it from
+   * the payout id and status, so a return issues a new one. Its format is
+   * paybox's own -- Quid does not publish one.
+   *
+   * The per-file `evidence/{id}` download was dropped from Quid's document by
+   * 2026-12-04 and is gone here too.
+   */
+  for (const suffix of ['confirmation', 'receipt'] as const) {
+    fastify.get<{ Params: { payoutId: string } }>(
+      `${API}/payouts/:payoutId/${suffix}`,
+      async (request, reply) => {
+        authenticate(request);
+        const transfer = await loadPayout(request.params.payoutId);
+        if (transfer.status !== 'successful' && transfer.status !== 'reversed') {
+          throw fail(
+            'invalid_state_transition',
+            'PAYOUT_CONFIRMATION_UNAVAILABLE',
+            'A payment confirmation is available once a payout is paid or returned.',
+          );
+        }
+        const version = transfer.status === 'reversed' ? 2 : 1;
+        return reply
+          .type('application/pdf')
+          .header('quid-confirmation-number', `QPC-${transfer.providerTransferId}-${version}`)
+          .header('content-disposition', `attachment; filename="${transfer.reference}.pdf"`)
+          .send(receiptPdf(transfer));
+      },
+    );
+  }
 
   function receiptPdf(transfer: Transfer): Buffer {
     const fee = typeof transfer.metadata.fee_minor === 'number' ? transfer.metadata.fee_minor : 0;
@@ -1406,6 +1836,21 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
       'Issued by paybox. No money moved.',
     ]);
   }
+
+  registerPayoutBatches(fastify, {
+    engine,
+    state,
+    clock,
+    ids,
+    api: API,
+    currency: QUIDDPAY_CURRENCY,
+    authenticate,
+    loadRecipient,
+    listPayouts,
+    activeGroups,
+    issuePayout,
+    payoutBody,
+  });
 
   /* --------------------------- the hosted page --------------------------- */
 

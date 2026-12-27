@@ -128,22 +128,75 @@ export const simulateSchema = z.object({
  * Quid's guide: "Do not mix the fields." The union enforces that rather than
  * accepting a payload that names a bank and a wallet and quietly picking one.
  */
+/**
+ * `PayoutRecipientCategoryEnum`. Quid defaults a new recipient to `other`.
+ * (docs.quiddpayments.com/openapi.json, read 2026-12-04.)
+ */
+export const RECIPIENT_CATEGORIES = [
+  'supplier',
+  'staff',
+  'contractor',
+  'agent',
+  'customer',
+  'other',
+] as const;
+
+/**
+ * `group_ids`: "Active recipient group IDs", at most 50. Whether each one is an
+ * active group in this merchant is checked by the route, which can see them.
+ */
+const groupIds = z.array(z.string().min(1)).max(50);
+
+const recipientExtras = {
+  customer_id: z.string().max(254).optional(),
+  category: z.enum(RECIPIENT_CATEGORIES).optional(),
+  group_ids: groupIds.optional(),
+};
+
 export const createRecipientSchema = z.discriminatedUnion('account_type', [
   z.object({
     account_type: z.literal('bank'),
     bank_id: z.string().max(80),
     account_number: z.string().regex(/^[0-9]{4,34}$/, 'Account number must be 4-34 digits.'),
     account_name: z.string().max(160),
-    customer_id: z.string().max(254).optional(),
+    ...recipientExtras,
   }),
   z.object({
     account_type: z.literal('momo'),
     network: z.enum(['mtn', 'telecel', 'at']),
     phone: z.string().max(40),
     account_name: z.string().max(160),
-    customer_id: z.string().max(254).optional(),
+    ...recipientExtras,
   }),
 ]);
+
+/**
+ * `PatchedPayoutRecipientUpdateRequest`. Quid: "Changes only category and
+ * group_ids. Payment details are not accepted here", so any other field is
+ * refused rather than silently ignored.
+ */
+/** `RecipientGroupCreate`. `merchant_id` and `environment` are fixed by the key. */
+export const createGroupSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  description: z.string().max(500).optional(),
+  merchant_id: z.string().optional(),
+  environment: z.enum(['test', 'live']).optional(),
+});
+
+/** `PatchedRecipientGroupUpdate`: "Changes name or description." */
+export const updateGroupSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  description: z.string().max(500).optional(),
+  merchant_id: z.string().optional(),
+  environment: z.enum(['test', 'live']).optional(),
+});
+
+export const updateRecipientSchema = z
+  .object({
+    category: z.enum(RECIPIENT_CATEGORIES).optional(),
+    group_ids: groupIds.optional(),
+  })
+  .strict();
 
 /**
  * The same, with `account_type` defaulted.
@@ -186,6 +239,16 @@ export const cancelPayoutSchema = z
   .optional()
   .transform((value) => value ?? {});
 
+/**
+ * Emulator-only: a rail's return of a paid payout. `amount_minor` is the
+ * principal returned now; `return_reference` is the economic reference a
+ * repeat must not credit twice.
+ */
+export const returnPayoutSchema = z.object({
+  amount_minor: z.number().int().positive().optional(),
+  return_reference: z.string().min(1).max(120).optional(),
+});
+
 /** Paging shared by the payout and recipient lists. */
 export const listQuerySchema = z.object({
   page: z.coerce.number().int().min(1).optional(),
@@ -198,4 +261,85 @@ export const checkoutPaySchema = z.object({
   rail: z.enum(QUIDDPAY_RAILS),
   phone: z.string().optional(),
   operator: z.string().optional(),
+});
+
+/* ---------------------------- payout batches ---------------------------- */
+
+const clientReference = z
+  .string()
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$/,
+    'client_reference must start alphanumeric and use only A-Z a-z 0-9 _ . : -',
+  );
+
+const scope = {
+  merchant_id: z.string().optional(),
+  environment: z.enum(['test', 'live']).optional(),
+};
+
+/** `BatchItem`. "A draft can be incomplete": recipient and amount may be absent. */
+const batchItem = z.object({
+  client_reference: clientReference,
+  recipient_id: z.string().nullable().optional(),
+  amount_minor: z.number().int().min(0).max(1_000_000_000_000).optional(),
+  currency: z.literal('GHS').optional(),
+  notes: z.string().max(500).optional(),
+  replaces_payout_id: z.string().optional(),
+});
+
+/** `BatchCreate`. */
+export const batchCreateSchema = z.object({
+  ...scope,
+  wallet_id: z.string().nullable().optional(),
+  client_reference: clientReference,
+  name: z.string().max(80).optional(),
+  items: z.array(batchItem),
+});
+
+/** `BatchVersion`. */
+export const batchVersionSchema = z.object({
+  ...scope,
+  wallet_id: z.string().nullable().optional(),
+  expected_version: z.number().int().min(1),
+  items: z.array(batchItem),
+});
+
+/** `BatchSubmit`. */
+export const batchSubmitSchema = z.object({
+  ...scope,
+  expected_version: z.number().int().min(1),
+  expected_quote_hash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  max_total_debit_minor: z.number().int().min(1).max(1_000_000_000_000_000).optional(),
+});
+
+/** `BatchCancel`. */
+export const batchCancelSchema = z.object({
+  ...scope,
+  expected_version: z.number().int().min(1).optional(),
+  reason: z.string().max(500).optional(),
+});
+
+/** `BatchReplacement`; each `ReplacementItem` names the payout it replaces. */
+export const batchReplacementSchema = z.object({
+  ...scope,
+  wallet_id: z.string().nullable().optional(),
+  client_reference: clientReference,
+  name: z.string().max(80).optional(),
+  expected_version: z.number().int().min(1),
+  items: z.array(batchItem.extend({ replaces_payout_id: z.string() })),
+});
+
+/** `ImportCreate`. */
+export const importCreateSchema = z.object({
+  ...scope,
+  client_reference: clientReference,
+  kind: z.enum(['recipient', 'payout']),
+  csv: z.string().max(5_242_880),
+});
+
+/** `ImportReview`. */
+export const importReviewSchema = z.object({
+  ...scope,
+  preview_hash: z.string().regex(/^[0-9a-f]{64}$/),
+  rows: z.array(z.number().int().min(1).max(500)).max(500),
 });
