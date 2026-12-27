@@ -10,10 +10,19 @@ import {
   type Transfer,
 } from '@paybox/shared';
 import type { PaymentEngine, Storage, TransferRecipient } from '@paybox/core';
+import multipart from '@fastify/multipart';
 import { assertWiseCredentials } from './auth.js';
+import { registerQ4Routes } from './q4.js';
 import { toWiseError } from './errors.js';
 import { toMajor, toMinor } from './money.js';
 import { derivedUuid, numericId, resolveNumeric } from './ids.js';
+import { DELIVERY_UPDATE_EVENT } from './webhook.js';
+import {
+  DEFAULT_STATE_CHANGE_VERSION,
+  forgetSubscriptionVersion,
+  recordSubscriptionVersion,
+  subscriptionVersion,
+} from './webhook-versions.js';
 import { WISE_FEE_MINOR, allRates, rateFor } from './rates.js';
 import { WISE_UNUSED_SECRET, WISE_TEST_PUBLIC_KEY } from './signature.js';
 import {
@@ -36,6 +45,8 @@ import {
   createQuoteSchema,
   createRecipientSchema,
   createSubscriptionSchema,
+  DELIVERY_UPDATES,
+  deliveryUpdateSchema,
   createTransferSchema,
   fundTransferSchema,
   ratesQuerySchema,
@@ -52,6 +63,8 @@ export interface WisePluginOptions {
   ids: IdFactory;
   baseUrl: string;
   basePath: string;
+  /** The shared secret for HMAC-signed uploads (settlement allocations). */
+  hmacSecret?: string;
   allowAnyKey?: boolean;
   autoAdvance?: boolean;
   autoAdvanceDelayMs?: number;
@@ -87,6 +100,10 @@ const RATE_TTL_MS = 3 * 24 * 60 * 60 * 1000;
  */
 export const wisePlugin: FastifyPluginAsync<WisePluginOptions> = async (fastify, options) => {
   const { engine, storage, clock, ids } = options;
+
+  // Case files and settlement allocations are multipart (2026Q4). Registered
+  // in Wise's scope only, as Bachs registers its own.
+  await fastify.register(multipart, { limits: { fileSize: 10 * 1024 * 1024, files: 2, fields: 10 } });
 
   fastify.setErrorHandler((error, _request, reply) => {
     const mapped = toWiseError(error, { now: clock.nowISO() });
@@ -1069,6 +1086,98 @@ export const wisePlugin: FastifyPluginAsync<WisePluginOptions> = async (fastify,
     return reply.status(200).send(found ?? balances[0] ?? {});
   });
 
+  /**
+   * `simulationTransferDeliveryUpdate` -- `POST /simulation/transfers/{id}/delivery-update`.
+   *
+   * New in 2026Q4 and, like the two simulation routes above, Wise's own
+   * sandbox endpoint (2026Q4 bundle and the delivery-status guide, both read
+   * 2026-12-04). It fires a `transfers#delivery-update` webhook and "does not
+   * change the transfer or payout state and does not require a particular
+   * transfer state". Every call is a new observation.
+   *
+   * It exists only under Wise's dated global versions -- there is no
+   * `/v1/...` form of it -- so it is served at `/{version}/simulation/...`
+   * for `2026Q4` and later, which is the base URL the guide calls it on.
+   */
+  fastify.post<{ Params: { apiVersion: string; transferId: string } }>(
+    '/:apiVersion/simulation/transfers/:transferId/delivery-update',
+    async (request, reply) => {
+      const version = request.params.apiVersion;
+      if (!/^\d{4}Q[1-4]$/.test(version) || version < '2026Q4') {
+        return reply.callNotFound();
+      }
+      authenticate(request);
+
+      const single = (message: string) =>
+        reply.status(400).send({ arguments: [], code: 'not.valid', message });
+      const field = (path: string, message: string) =>
+        reply
+          .status(400)
+          .send({ errors: [{ arguments: [], code: 'not.valid', message, path }] });
+
+      const raw = (request.body ?? {}) as Record<string, unknown>;
+      if (raw.scheme !== undefined && raw.scheme !== null && raw.scheme !== 'sepa_instant_credit_transfer') {
+        return single('scheme is not supported');
+      }
+      const parsed = deliveryUpdateSchema.safeParse(raw);
+      if (!parsed.success) return reply.status(400).send({ arguments: [], code: 'message.not.readable' });
+      const body = parsed.data;
+
+      const path = body.delivery_update_path ?? [];
+      if (path.length === 0) {
+        return field('deliveryUpdatePath', 'delivery_update_path must be non-empty');
+      }
+      if (new Set(path).size !== path.length) {
+        return field('deliveryUpdatePath', 'delivery_update_path must not contain duplicates');
+      }
+      const order = path.map((update) => DELIVERY_UPDATES.indexOf(update));
+      if (order.some((rank, index) => index > 0 && rank <= (order[index - 1] as number))) {
+        return single('delivery_update_path must follow the delivery progression order');
+      }
+      if (!body.delivery_update) {
+        return field('deliveryUpdate', 'delivery_update must not be null');
+      }
+      if (!path.includes(body.delivery_update)) {
+        return single('delivery_update must be contained in delivery_update_path');
+      }
+
+      const transfer = resolveNumeric(await wiseTransfers(), request.params.transferId);
+      if (!transfer) {
+        return reply.status(404).send({
+          errors: [{ arguments: [], code: 'transfer_not_found', message: 'Transfer not found' }],
+        });
+      }
+
+      // Deterministic, and new on every call: the count of earlier
+      // observations is part of what the id is derived from.
+      const earlier = (await storage.events.listByResource(transfer.id)).filter(
+        (event) => event.type === DELIVERY_UPDATE_EVENT,
+      ).length;
+      const observationId = derivedUuid(`${transfer.id}:${earlier + 1}`, 'observation');
+      const occurredAt = clock.nowISO();
+
+      await engine.recordEvent({
+        provider: PROVIDER,
+        type: DELIVERY_UPDATE_EVENT,
+        resourceType: 'transfer',
+        resourceId: transfer.id,
+        data: {
+          observation_id: observationId,
+          occurred_at: occurredAt,
+          scheme: body.scheme ?? null,
+          delivery_update_path: path,
+          delivery_update: body.delivery_update,
+          // "Published timestamps are truncated to milliseconds."
+          estimated_delivery_at: body.estimated_delivery_at
+            ? new Date(body.estimated_delivery_at).toISOString()
+            : null,
+        },
+      });
+
+      return reply.send({ observation_id: observationId, occurred_at: occurredAt });
+    },
+  );
+
   /* ------------------------------ webhooks ------------------------------ */
 
   /**
@@ -1101,6 +1210,7 @@ export const wisePlugin: FastifyPluginAsync<WisePluginOptions> = async (fastify,
         createdAt: now,
         updatedAt: now,
       });
+      await recordSubscriptionVersion(storage, endpoint.id, body.delivery.version, now);
 
       return reply.status(201).send(subscriptionBody(endpoint, profile, body.delivery.version));
     },
@@ -1113,10 +1223,13 @@ export const wisePlugin: FastifyPluginAsync<WisePluginOptions> = async (fastify,
       authenticate(request);
       const profile = await requireProfile(request.params.profileId);
       const endpoints = await storage.webhooks.listEndpoints();
+      const own = endpoints.filter((endpoint) => endpoint.provider === PROVIDER);
       return reply.send(
-        endpoints
-          .filter((endpoint) => endpoint.provider === PROVIDER)
-          .map((endpoint) => subscriptionBody(endpoint, profile, '2.0.0')),
+        await Promise.all(
+          own.map(async (endpoint) =>
+            subscriptionBody(endpoint, profile, await versionOf(endpoint.id)),
+          ),
+        ),
       );
     },
   );
@@ -1137,7 +1250,7 @@ export const wisePlugin: FastifyPluginAsync<WisePluginOptions> = async (fastify,
       if (!found) {
         throw new PayboxError('not_found', `No subscription "${request.params.subscriptionId}".`);
       }
-      return reply.send(subscriptionBody(found, profile, '2.0.0'));
+      return reply.send(subscriptionBody(found, profile, await versionOf(found.id)));
     },
   );
 
@@ -1154,10 +1267,18 @@ export const wisePlugin: FastifyPluginAsync<WisePluginOptions> = async (fastify,
           (endpoint.id === request.params.subscriptionId ||
             derivedUuid(endpoint.id, 'subscription') === request.params.subscriptionId),
       );
-      if (found) await storage.webhooks.deleteEndpoint(found.id);
+      if (found) {
+        await storage.webhooks.deleteEndpoint(found.id);
+        await forgetSubscriptionVersion(storage, found.id);
+      }
       return reply.status(204).send();
     },
   );
+
+  /** The version a subscription asked for; `2.0.0` for one it never named. */
+  async function versionOf(endpointId: string): Promise<string> {
+    return (await subscriptionVersion(storage, endpointId)) ?? DEFAULT_STATE_CHANGE_VERSION;
+  }
 
   function subscriptionBody(
     endpoint: { id: string; url: string; eventTypes: string[]; description: string | null; createdAt: string },
@@ -1174,6 +1295,19 @@ export const wisePlugin: FastifyPluginAsync<WisePluginOptions> = async (fastify,
       created_at: endpoint.createdAt,
     };
   }
+
+  registerQ4Routes(fastify, {
+    engine,
+    storage,
+    clock,
+    ids,
+    baseUrl: options.baseUrl,
+    basePath: options.basePath,
+    hmacSecret: options.hmacSecret ?? 'wise_hmac_test_local',
+    authenticate,
+    profiles,
+    transfers: wiseTransfers,
+  });
 
   /**
    * Emulator-only: the public key paybox signs webhooks with.

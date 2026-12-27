@@ -34,7 +34,7 @@ reaches a payment network, and it refuses live API keys.
 | Quid Payments | `/quiddpay` | 61 | **Partial** — [what works](docs/quiddpay.md) |
 | Tingg | `/tingg` | 11 | **Partial** — [what works](docs/tingg.md) |
 | WeWire | `/wewire` | 46 | **Partial** — [what works](docs/wewire.md) |
-| Wise | `/wise` | 30 | **Partial** — [what works](docs/wise.md) |
+| Wise | `/wise` | 46 | **Partial** — [what works](docs/wise.md) |
 | Bachs | `/bachs` | 119 | **Partial** — [what works](docs/bachs.md) |
 <!-- coverage:end -->
 

@@ -581,6 +581,110 @@ describe('simulation', () => {
     expect(response.json().status).toBe('outgoing_payment_sent');
   });
 
+  it('reports every transfer as a standard one', async () => {
+    const { id } = await fundedTransfer();
+    // `type` on the transfer, added 2026-11-23 (docs.wise.com/changelog).
+    expect((await get(`/v1/transfers/${id}`)).json().type).toBe('standard');
+  });
+
+  it('triggers a delivery update without moving the transfer (2026Q4)', async () => {
+    const { profile, id } = await fundedTransfer();
+    await post(`/v2/profiles/${profile}/subscriptions`, {
+      name: 'Delivery updates',
+      trigger_on: 'transfers#delivery-update',
+      delivery: { version: '4.0.0', url: 'https://example.test/delivery' },
+    });
+    const before = (await get(`/v1/transfers/${id}`)).json().status;
+
+    const body = {
+      scheme: 'sepa_instant_credit_transfer',
+      delivery_update_path: ['recipient_provider_accepted', 'scheme_settled'],
+      delivery_update: 'recipient_provider_accepted',
+      estimated_delivery_at: '2026-10-01T10:00:05.000Z',
+    };
+    const first = await post(`/2026Q4/simulation/transfers/${id}/delivery-update`, body);
+    expect(first.statusCode).toBe(200);
+    expect(first.json().observation_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4/);
+    expect(first.json().occurred_at).toBeTruthy();
+
+    // "Repeating the request creates another observation."
+    const second = await post(`/2026Q4/simulation/transfers/${id}/delivery-update`, body);
+    expect(second.json().observation_id).not.toBe(first.json().observation_id);
+
+    // "Does not change the transfer or payout state."
+    expect((await get(`/v1/transfers/${id}`)).json().status).toBe(before);
+
+    await advance('30s');
+    const deliveries = transport.sent
+      .filter((call) => call.url === 'https://example.test/delivery')
+      .map((call) => JSON.parse(call.body));
+    expect(deliveries).toHaveLength(2);
+    expect(deliveries[0]).toMatchObject({
+      schema_version: '4.0.0',
+      event_type: 'transfers#delivery-update',
+      data: {
+        resource: { type: 'transfer', id },
+        observation_id: first.json().observation_id,
+        occurred_at: first.json().occurred_at,
+        scheme: 'sepa_instant_credit_transfer',
+        delivery_update_path: ['recipient_provider_accepted', 'scheme_settled'],
+        delivery_update: 'recipient_provider_accepted',
+        estimated_delivery_at: '2026-10-01T10:00:05.000Z',
+      },
+    });
+  });
+
+  it('answers a bad delivery update with Wise’s own error bodies', async () => {
+    const { id } = await fundedTransfer();
+    const url = `/2026Q4/simulation/transfers/${id}/delivery-update`;
+
+    const outside = await post(url, {
+      delivery_update_path: ['funds_available'],
+      delivery_update: 'partner_accepted',
+    });
+    expect(outside.statusCode).toBe(400);
+    expect(outside.json()).toEqual({
+      arguments: [],
+      code: 'not.valid',
+      message: 'delivery_update must be contained in delivery_update_path',
+    });
+
+    const empty = await post(url, { delivery_update_path: [], delivery_update: 'funds_available' });
+    expect(empty.statusCode).toBe(400);
+    expect(empty.json()).toEqual({
+      errors: [
+        {
+          arguments: [],
+          code: 'not.valid',
+          message: 'delivery_update_path must be non-empty',
+          path: 'deliveryUpdatePath',
+        },
+      ],
+    });
+
+    const scheme = await post(url, {
+      scheme: 'au_npp',
+      delivery_update_path: ['funds_available'],
+      delivery_update: 'funds_available',
+    });
+    expect(scheme.statusCode).toBe(400);
+    expect(scheme.json().message).toBe('scheme is not supported');
+
+    const missing = await post('/2026Q4/simulation/transfers/123/delivery-update', {
+      delivery_update_path: ['funds_available'],
+      delivery_update: 'funds_available',
+    });
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json().errors[0].code).toBe('transfer_not_found');
+
+    // "Available in sandbox only, from API version 2026Q4."
+    const tooEarly = await post(`/2026Q3/simulation/transfers/${id}/delivery-update`, {
+      delivery_update_path: ['funds_available'],
+      delivery_update: 'funds_available',
+    });
+    expect(tooEarly.statusCode).toBe(404);
+  });
+
   it('distinguishes funds_converted from processing', async () => {
     const { id } = await fundedTransfer();
     expect((await get(`/v1/transfers/${id}`)).json().status).toBe('processing');
@@ -755,6 +859,47 @@ describe('webhooks', () => {
     expect(bodies[0].schema_version).toBe('2.0.0');
     expect(bodies[0].data.resource.type).toBe('transfer');
     expect(bodies[0].data.resource.id).toBe(transfer.id);
+  });
+
+  it('sends each subscription the schema version it asked for', async () => {
+    const profile = await profileId();
+    for (const [version, url] of [
+      ['2.0.0', 'https://example.test/v2'],
+      ['4.0.0', 'https://example.test/v4'],
+      ['4.1.0', 'https://example.test/v41'],
+    ] as const) {
+      await post(`/v2/profiles/${profile}/subscriptions`, {
+        name: version,
+        trigger_on: 'transfers#state-change',
+        delivery: { version, url },
+      });
+    }
+    // The stored version is what the subscription reports back.
+    const listed = (await get(`/v2/profiles/${profile}/subscriptions`)).json();
+    expect(listed.map((row: { delivery: { version: string } }) => row.delivery.version).sort()).toEqual([
+      '2.0.0',
+      '4.0.0',
+      '4.1.0',
+    ]);
+
+    await topUp(profile, 'GBP', 500);
+    const account = await createRecipient('GBP');
+    const transfer = await createTransfer(await createQuote(profile), account);
+    await post(`/v3/profiles/${profile}/transfers/${transfer.id}/payments`, { type: 'BALANCE' });
+    await advance('30s');
+
+    const first = (url: string) => {
+      const call = transport.sent.find((sent) => sent.url === url);
+      expect(call, `a delivery to ${url}`).toBeDefined();
+      return JSON.parse(call!.body);
+    };
+    expect(first('https://example.test/v2').schema_version).toBe('2.0.0');
+    expect(first('https://example.test/v2').data.type).toBeUndefined();
+    expect(first('https://example.test/v4').schema_version).toBe('4.0.0');
+    expect(first('https://example.test/v4').data.type).toBeUndefined();
+    // 4.1.0 "adds data.type, which matches type on the transfer" (2026-11-23).
+    expect(first('https://example.test/v41').schema_version).toBe('4.1.0');
+    expect(first('https://example.test/v41').data.type).toBe('standard');
   });
 
   it('lists and deletes subscriptions', async () => {

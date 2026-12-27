@@ -11,6 +11,23 @@ fetched from `docs.wise.com/_bundle/api-reference/@latest/index.json` and read
 from `docs.wise.com/guides/developer/webhooks/event-handling`, read the same
 day.
 
+**Re-checked 2026-12-04 against `2026Q4`** (the `@latest` bundle that day,
+sha256 `1322837361b57c17…`). Every operation paybox serves is unchanged between
+the `2026Q3` and `2026Q4` bundles. Wise edits each version's bundle in place,
+so the changelog at `docs.wise.com/changelog` is what dates a change; the ones
+after 2026-08-29 that touch this adapter are:
+
+- **1 Oct 2026, 2026Q4:** transfer delivery update simulation, which sends a
+  `transfers#delivery-update` webhook. Implemented.
+- **23 Nov 2026:** `type` on transfers (`standard`, `third_party`, `charge`)
+  and schema `4.1.0` of `transfers#state-change` with `data.type`.
+  Implemented; every paybox transfer is `standard`.
+
+The 2026Q4 release also added SAML single sign-on, account details by id,
+case file uploads, GPI tracking, settlement allocations (with their own
+simulation and two new webhooks) and a business-registry lookup. All are
+implemented; see [2026Q4 additions](#2026q4-additions).
+
 Note for anyone re-verifying: `docs.wise.com/api-reference/openapi.json`
 returns the documentation site's HTML shell, not a spec. The bundle URL above
 is the real thing.
@@ -80,10 +97,25 @@ five providers give.
 | `GET /v1/profiles/{profileId}/total-funds/{currency}` | **Compatible** | |
 | `GET /v1/simulation/transfers/{id}/{status}` | **Compatible** | **Wise's own** sandbox driver. |
 | `POST /v1/simulation/balance/topup` | **Compatible** | **Wise's own** sandbox funding. |
+| `POST /2026Q4/simulation/transfers/{id}/delivery-update` | **Compatible** | **Wise's own**, from 2026Q4. Served under the dated version base (`2026Q4` or later), since it has no `/v1` form. |
+| `GET /2026Q4/balances/account-details/{id}` | **Partially compatible** | Synthetic GB, US and BE details per profile. |
+| `GET /2026Q4/business-registry/lookup` | **Partially compatible** | Wise's two example businesses; GB only. |
+| `POST /2026Q4/cases/files`, `GET /2026Q4/cases/files` | **Compatible** | PDF, JPEG or PNG; metadata only is kept. |
+| `POST /2026Q4/gpi-tracking` | **Partially compatible** | Derived from the transfer's status. |
+| `POST /2026Q4/settlement/allocations` | **Compatible** | HMAC-signed; `202`. |
+| `GET /2026Q4/settlement/allocations/{id}` | **Compatible** | `includePaymentIntents`, paged. |
+| `GET /2026Q4/settlement/allocations/{id}/payment-intents/{id}` | **Compatible** | |
+| `POST /2026Q4/simulation/settlement/funds` | **Compatible** | **Wise's own** sandbox step; `204`. |
+| `GET /2026Q4/saml2/metadata` | **Partially compatible** | paybox's SP metadata. |
+| `GET /2026Q4/saml2/authenticate/{registrationId}` | **Partially compatible** | Needs a registration; see below. |
+| `POST /2026Q4/login/saml2/sso` | **Partially compatible** | Signature **not** verified. |
+| `GET /wise/paybox/account-details` | **Emulator-only** | Lists the account-detail ids. |
+| `POST /wise/paybox/saml/registrations` | **Emulator-only** | Names an identity provider. |
+| `GET /wise/paybox/saml/signed-in` | **Emulator-only** | Where a sign-in lands without a RelayState. |
 | `POST`/`GET /v2/profiles/{profileId}/subscriptions` | **Compatible** | Registers against paybox's webhook store. |
 | `GET`/`DELETE /v2/profiles/{p}/subscriptions/{id}` | **Compatible** | |
 | `GET /wise/paybox/webhook-public-key` | **Emulator-only** | The RSA public key paybox signs with. |
-| Cards, spend controls, spend limits, card orders, batch groups, disputes, cases, KYC review, SCA (OTP, PIN, facemaps, device fingerprints), JOSE, digital wallets, direct debit, bank account details, address, activity, GPI tracking, comparison, claim account, payins, bulk settlement, verification, 3DS, third-party transfers, incoming transfers | **Not supported** | |
+| Cards, spend controls, spend limits, card orders, batch groups, disputes, cases (beyond file upload), KYC review, SCA (OTP, PIN, facemaps, device fingerprints), JOSE, digital wallets, direct debit, the 2026Q3 bank account details API, address, activity, comparison, claim account, payins, bulk settlement, verification, 3DS, third-party transfers, incoming transfers | **Not supported** | |
 
 Wise's published surface is 174 paths across 50 tags. This adapter implements
 the payout core. Every tag left out is named in the row above.
@@ -226,6 +258,23 @@ the body.
 One trigger, five outcomes — the consumer reads `current_state`. Headers are
 `X-Signature-SHA256` and `X-Delivery-Id`.
 
+**Schema versions.** A subscription's `delivery.version` decides the payload it
+receives: `2.0.0`, `4.0.0` (the same fields), or `4.1.0`, which adds
+`data.type` matching the transfer's `type`. The subscription endpoints report
+the version that was asked for. An endpoint registered through paybox's
+control API rather than Wise's subscription API names no version and receives
+`2.0.0`.
+
+**Delivery updates.** `POST /{version}/simulation/transfers/{id}/delivery-update`
+records an observation and sends `transfers#delivery-update` (schema `4.0.0`,
+the guide's example) to subscriptions with that `trigger_on`. It never moves the
+transfer, and every call is a new `observation_id`, derived from the transfer
+and a count so it is deterministic. The validation errors are Wise's
+`simulation-error` shapes; the messages Wise publishes are used verbatim, and
+the three it does not (duplicates, ordering, a missing `delivery_update`)
+follow the same form. paybox never sends a delivery update on its own, which
+matches Wise: "Not every payout produces delivery evidence".
+
 **Not emitted:** every other trigger in Wise's catalogue —
 `balances#credit`, `balances#update`, `profiles#state-change`,
 `cards#transaction-state-change`, `kyc-reviews#state-change`,
@@ -233,6 +282,77 @@ One trigger, five outcomes — the consumer reads `current_state`. Headers are
 the rest. paybox has no cards, KYC lifecycle, or case management to report on.
 Where a provider does not send something, neither does paybox — and where
 paybox cannot produce something a provider does send, this file says so.
+
+## 2026Q4 additions
+
+All of these exist only under Wise's dated global versions, so they are served
+at `/wise/{version}/…` for `2026Q4` and later; an earlier version is `404`.
+Sources: the 2026Q4 bundle and the guides it links, read 2026-12-04.
+
+**Account details by id.** Every profile has receiving details in GBP (`GB`:
+sort code, account number, IBAN), USD (`US`: routing and account number) and
+EUR (`BE`: IBAN). They are synthetic but well-formed: the IBANs carry real
+ISO 13616 check digits. The institution details are those of Wise's own
+examples. Wise has no list in 2026Q4 (the 2026Q3 list was removed; partners
+get ids at onboarding), so `GET /wise/paybox/account-details?profileId=` lists
+them. An id paybox does not hold is `404`, as Wise answers an unsupported
+country.
+
+**Business lookup.** GB only: any other country is `422`, a blank number `400`.
+paybox reaches no register, so it answers from the two businesses Wise's own
+examples use: `13211214` (Wise Limited, with directors and an empty UBO list)
+and `SC654321` (Kestrel Lane Consulting Ltd, whose UBOs "couldn't be looked
+up", so `ubos` is `{}`). Any other number is `404`.
+
+**Case files.** `multipart/form-data` with `file` (PDF, JPEG or PNG) and
+`submissionData` (`{ "profileId", "purpose": "GENERAL" }`, as a field or a JSON
+part). The answer is `201` with a UUID `fileId` and `createdAt` "without
+timezone", as Wise writes it. Only the metadata is kept: there is no download.
+The list pages with `pageNumber`/`pageSize` and filters on `profileId`.
+
+**GPI tracking.** By `TRANSFER_ID` or `UETR` (each transfer has a stable UETR,
+derived from its id). paybox's transfers cross no SWIFT network, so the
+tracking follows the transfer and the mapping is paybox's: in flight is
+`ACSP` (`G000`), `outgoing_payment_sent` is `ACCC` with the confirmed amount,
+`bounced_back` and `funds_refunded` are `RJCT` (`AC04`), and a transfer not yet
+sent has no tracking (`transactions: []`).
+
+**Settlement allocations (Bring Your Own PSP).** Funds arrive first:
+`POST /simulation/settlement/funds` with a `BYOPSP_…` reference records them
+and sends `settlement#funds-received`. Then `POST /settlement/allocations`
+takes `command` (`paymentReference`, `expectedTotalAmount`, `currency`) and
+`file`, a SAR CSV with the guide's columns (`transactionId`, `profileId`,
+`recipientType`, `sourceCurrency`, `sourceAmount`, `targetCurrency`,
+`targetAmount`, `allocationType`, `paymentReference`, `reason`, `createdAt`).
+
+The request must be **HMAC-signed** exactly as Wise's guide says:
+`X-Signature` is the lowercase hex HMAC-SHA256, under the shared secret, of
+`{timestamp}.{sha256(command bytes)}.{sha256(file bytes)}`, with the timestamp
+in `X-Signature-Timestamp` and a 300-second tolerance either way. Each failure
+is `400` with Wise's own `detail`. paybox's secret is `wise_hmac_test_local_…`,
+printed in the startup banner beside the API token.
+
+An allocation starts `NEW`. With no funds under its reference it waits in
+`MATCHING_FUNDS`; when funds arrive (before or after), equal amounts make it
+`MATCHED`, then every intent `SETTLED` and the allocation `COMPLETED`, while
+any other amount makes it `MISMATCHED`. Each change sends
+`allocations#state-changed`. Settling credits each `CREDIT` intent's target
+amount, and debits each `DEBIT` one, on paybox's Wise balance, which is one
+balance per currency rather than one per profile. Both webhooks go to
+endpoints subscribed to them; Wise offers them to application-level
+subscriptions only, which paybox does not model, so subscribe with the
+control API or a subscription's `trigger_on`. `subscription_id` is `null`, as
+on every paybox Wise event. `clientKey` is `paybox-local-client`.
+
+**SAML single sign-on.** Wise sets up an identity provider with your account
+team; `POST /wise/paybox/saml/registrations` with `registrationId` and
+`idpSsoUrl` stands in for that. `GET /saml2/authenticate/{registrationId}`
+then redirects to the IdP with a deflated, base64 `AuthnRequest`, and
+`GET /saml2/metadata` gives paybox's SP metadata (no signing certificate:
+paybox signs nothing). The ACS reads the `SAMLResponse` status and redirects to
+the `RelayState` or to paybox's own landing page. **It does not verify the
+response's signature**: paybox holds no IdP certificate and has no dashboard to
+sign in to, so never treat it as proof of identity.
 
 ## The signing keypair
 
@@ -255,10 +375,15 @@ Fetch the public key from `GET /wise/paybox/webhook-public-key`.
 ## Not supported
 
 Cards and card orders, spend controls and limits, batch groups, disputes,
-support cases, KYC review flows, all SCA surfaces (OTP, PIN, facemaps, device
+support cases (beyond file upload), KYC review flows, all SCA surfaces (OTP, PIN, facemaps, device
 fingerprints, sessions, OTT), JOSE, digital wallets, direct-debit accounts,
-bank account details, addresses, activity feeds, GPI tracking, the comparison
+the 2026Q3 bank account details API, addresses, activity feeds, the comparison
 API, claim-account, pay-in deposit details, bulk settlement, verification,
 3DS, third-party transfers, incoming transfers, link requests, hold-limit
 breaches, excess-money accounts, balance statements, and multi-currency
 account configuration.
+
+Wise's dated global versions are served only for the 2026Q4 additions above
+(`/2026Q4/transfers` and the other per-resource operations keep their
+`/v1`…`/v4` paths, which Wise says "remain available"). Application-level
+webhook subscriptions are not modelled.
