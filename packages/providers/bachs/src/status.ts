@@ -253,6 +253,8 @@ export function subscriptionStatusOf(
   now: number,
 ): BachsSubscriptionStatus {
   if (core.status === 'cancelled' || core.status === 'completed') return 'canceled';
+  // `paused` is in Bachs' own subscription enum.
+  if (core.status === 'paused') return 'paused';
   if (stored?.owing) return stored.exhausted ? 'unpaid' : 'past_due';
   switch (core.status) {
     case 'attention':

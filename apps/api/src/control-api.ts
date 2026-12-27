@@ -13,6 +13,9 @@ import type { SimulatedOutcome } from '@paybox/simulator';
 import { generateBachsWebhookSecret } from '@paybox/bachs';
 import { generateStripeWebhookSecret } from '@paybox/stripe';
 import { generateWewireWebhookSecret } from '@paybox/wewire';
+
+/** What `POST /api/subscriptions/:id/disable` may move a subscription to. */
+const DISABLE_TARGETS = ['non_renewing', 'cancelled', 'paused'] as const;
 import { TINGG_UNUSED_SECRET } from '@paybox/tingg';
 import { WISE_UNUSED_SECRET } from '@paybox/wise';
 import type { PayboxContext } from './context.js';
@@ -305,13 +308,24 @@ export const controlApiPlugin: FastifyPluginAsync<{ context: PayboxContext }> = 
     };
   });
 
+  /**
+   * Stop a subscription renewing: `non_renewing` (the default), `cancelled`,
+   * or `paused`. Nothing else: this route used to pass any status straight to
+   * the state machine, so `attention` or `active` could be set from here
+   * without the provider's own bookkeeping running.
+   */
   fastify.post<{ Params: { id: string }; Body: { status?: string } }>(
     '/subscriptions/:id/disable',
-    async (request) =>
-      engine.transitionSubscription(
-        request.params.id,
-        (request.body?.status ?? 'non_renewing') as 'non_renewing',
-      ),
+    async (request) => {
+      const status = request.body?.status ?? 'non_renewing';
+      if (!DISABLE_TARGETS.includes(status as (typeof DISABLE_TARGETS)[number])) {
+        throw new PayboxError(
+          'validation_failed',
+          `status must be one of ${DISABLE_TARGETS.join(', ')}; got "${status}".`,
+        );
+      }
+      return engine.transitionSubscription(request.params.id, status as (typeof DISABLE_TARGETS)[number]);
+    },
   );
 
   fastify.get('/invoices', async () => storage.invoices.list({ limit: 100 }));

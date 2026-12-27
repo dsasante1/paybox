@@ -39,6 +39,23 @@ Five of Bachs' phases are here.
 
 [Not implemented](#not-implemented) lists what comes later.
 
+**Re-checked 2026-12-04.** The OpenAPI document has changed (sha256 now
+`cbcd769fc11c65ab…d23434669`). Every operation paybox serves is still in it,
+and 1,737 responses from the test suite were validated against it: the only
+failures are the contradictions and choices already recorded below (`prevented`
+disputes, the mobile-money provider list's shape, status codes the spec does not
+list), plus two fields paybox sends as `null` when the client omitted them
+where the schema now types a string: a payout destination's `name` and a
+product's `price.amount`. Bachs publishes no changelog, and no copy of the
+earlier document survives, so field-level changes that the suite does not
+exercise cannot be ruled out.
+
+New in the document, and now implemented: **apps with OAuth**, the **account
+closure check** and **soft deletion**, **seller access** (`dashboard` modes,
+login links and invites), and **compliance file upload**. See [Apps](#apps),
+[Closing an account](#closing-an-account), [Seller access](#seller-access) and
+[Compliance files](#compliance-files).
+
 ## Endpoints
 
 ### Checkout sessions and payments
@@ -146,6 +163,11 @@ are listed with Connect below.
 | `POST /v1/accounts/{account_id}` | **Partially compatible** | Requirements follow paybox's own catalogue, because Bachs publishes none. See [Requirements](#requirements). |
 | `GET /v1/accounts/{account_id}/capabilities` | **Compatible** | Every applicable capability, `unrequested` included. |
 | `POST /v1/accounts/{account_id}/account-links` | **Compatible** | `200`; single use; expires in 30 days. |
+| `DELETE /v1/accounts/{account_id}` | **Compatible** | Soft deletion; `409` while blocked; retries return the closure. No email is sent. |
+| `GET /v1/accounts/{account_id}/closure-check` | **Partially compatible** | Blocker kinds besides `withdrawal_in_progress` are paybox's. See [Closing an account](#closing-an-account). |
+| `POST /v1/accounts/{account_id}/login_links` | **Partially compatible** | `light` accounts only; opens paybox's page, since there is no seller dashboard. |
+| `POST /v1/accounts/{account_id}/dashboard_invite` | **Partially compatible** | `full` accounts only; no email is sent. |
+| `POST /v1/files` | **Compatible** | A compliance file; JPEG, PNG or PDF up to 10 MB; never downloadable. |
 | `POST /v1/accounts/{account_id}/documents` | **Compatible** | `201`; a certificate of incorporation goes to review. |
 | `GET /v1/accounts/{account_id}/persons` | **Compatible** | Oldest first; default page 50; a limit outside 1–100 is `422`. |
 | `POST /v1/accounts/{account_id}/persons` | **Compatible** | `201`. |
@@ -155,6 +177,15 @@ are listed with Connect below.
 | `POST /v1/accounts/{account_id}/persons/{person_id}/documents` | **Compatible** | `201`; a primary ID puts the person in review. |
 | `GET /v1/reference/business-structures` | **Partially compatible** | Nigeria's three, the only ones published. |
 | `GET /v1/reference/product-categories` | **Partially compatible** | The two published categories. |
+
+### Apps (OAuth)
+
+| Endpoint | Status | Notes |
+| --- | --- | --- |
+| `GET /connect/oauth/.well-known/oauth-authorization-server` | **Compatible** | RFC 8414 discovery; no authentication. |
+| `GET /connect/oauth/authorize` | **Partially compatible** | Opens paybox's approval page. See [Apps](#apps). |
+| `POST /v1/connect/oauth/token` | **Compatible** | Code exchange with PKCE S256, and refresh rotation. |
+| `POST /v1/connect/oauth/revoke` | **Compatible** | `200` with an empty body, even for an unknown token. |
 
 ### Connect: money
 
@@ -209,6 +240,22 @@ page and are **not Bachs API**:
 | `POST /c/{token}/complete` | **Emulator-only** | Completes a free checkout. |
 | `POST /c/{token}/pay` | **Emulator-only** | Starts an attempt on one corridor. |
 | `POST /c/{token}/simulate` | **Emulator-only** | paybox's test controls. |
+
+Bachs runs these in its dashboard; paybox has none, so they are routes of its
+own, **not Bachs API**:
+
+| Endpoint | Status | Notes |
+| --- | --- | --- |
+| `POST /paybox/apps` | **Emulator-only** | Registers an app (**Developer Portal → Apps → Create app**). |
+| `DELETE /paybox/apps/{client_id}` | **Emulator-only** | Deletes it; every connection ends with reason `deleted`. |
+| `POST /paybox/apps/{client_id}/suspend` | **Emulator-only** | Suspends it, as Bachs would; reason `suspended`. |
+| `GET`/`PATCH /paybox/apps/{client_id}` | **Emulator-only** | The app page: details, OAuth and webhook settings, visibility and the last checks. A published app is checked again before an edit saves. |
+| `POST /paybox/apps/{client_id}/publish` | **Emulator-only** | **Publish as unlisted** / **Publish as public**: the eight checks run first. |
+| `POST /paybox/apps/{client_id}/make-private` | **Emulator-only** | **Make private**, at once. |
+| `GET /paybox/app-directory` | **Emulator-only** | **Apps → Browse**: the public apps, each with its install URL. |
+| `POST /paybox/app-connections/{connection_id}/disconnect` | **Emulator-only** | The business's **Disconnect**; reason `merchant`. |
+| `POST /connect/oauth/authorize/{request_id}` | **Emulator-only** | The approval page's own Allow/Cancel form. |
+| `GET /connect/login/{token}` | **Emulator-only** | Where a login link lands. |
 
 Bachs hosts its customer portal at `portal.bachs.io/s/{token}`; paybox's is at
 `/bachs/portal/s/{token}`, and a portal session's `url` points there.
@@ -398,8 +445,17 @@ handling; this is paybox's choice.
 | `unpaid` | Recovery ran out and the account keeps unpaid subscriptions. |
 | `canceled` | Terminal. |
 
-`paused` is in the OpenAPI enum but no endpoint reaches it, so paybox never
-produces it.
+`paused` is in the OpenAPI enum but no Bachs endpoint reaches it. paybox's
+own control API can set it (`POST /api/subscriptions/{id}/disable` with
+`{"status":"paused"}`), and Bachs never says what a paused subscription does,
+so paybox's rule is its own: **no card is charged while paused**. A paused
+period passes unbilled, as a recovering one does. A plan change is refused
+with `400 SUBSCRIPTION_NOT_MODIFIABLE`, as it is while `past_due`. A failed
+invoice's retries are put off a day at a time, and the rest of the ladder
+moves with them, so recovery carries on where it stopped once the
+subscription is resumed. A subscription resumed with an invoice still owed
+reads `past_due`, raises no new invoice until that one is paid, and a card
+change retries it at once.
 
 ### Recovery
 
@@ -912,6 +968,156 @@ goes through the same path as `fields`, then redirects to `return_url`. A used,
 superseded or expired link redirects to `refresh_url`, where your handler mints
 a new one. Documents are attached through the API: the page has no upload.
 
+### Seller access
+
+An account's `dashboard` (`none`, `light` or `full`, default `none`) and
+`dashboard_features` are set on create and update, and the account reports
+`dashboard`, all five `dashboard_features` and `dashboard_access`
+(connect/seller-dashboard, read 2026-12-04). Modes only go up: lowering one is
+`400 dashboard_cannot_be_lowered`. Features you omit keep their value; in `none`
+mode every feature reads `false`, and they come back if you raise it.
+
+A login link (`light` only, else `400 login_links_need_light`) works once and
+for five minutes. Bachs would then email a code and open connect.bachs.io;
+paybox has no seller dashboard, so the link opens a page that says which
+account it would open, and a second visit is `410`. A dashboard invite
+(`full` only, else `400 dashboard_invite_needs_full`) sets `dashboard_access`
+to `invited`. "Invites are not sent in the sandbox", and paybox sends no mail.
+
+### Closing an account
+
+`GET /v1/accounts/{id}/closure-check` and `DELETE /v1/accounts/{id}` work only
+on an account the platform owns directly; anything else is `404`. Both list the
+same blockers: a nonzero balance in any currency (`balance`), a payout not yet
+finished (`withdrawal_in_progress`, Bachs' own kind), a refund in flight
+(`refund_in_progress`), an undecided dispute (`open_dispute`) and a renewing
+subscription (`active_subscription`). Bachs names only the first published kind;
+the others are paybox's. A blocked deletion is `409 ACCOUNT_CLOSURE_BLOCKED`
+with the blockers and closes nothing. A deletion keeps every record, sets
+`is_active: false`, and from then on `X-Account-Id` with that account is `403`.
+`confirm_name`, when sent, must be the account's name, or its id when it has
+none. `confirmation_email_sent` is `false`: paybox sends no mail.
+
+### Compliance files
+
+`POST /v1/files` takes `multipart/form-data` with `file` and `purpose`
+(`identity_document` or `account_requirement`). The type is judged from the
+bytes, not the declared type. The file belongs to `X-Account-Id`'s account, or
+to the platform, and is stored private: the response has no URL. Attach it with
+the existing routes: an `identity_document` to a person
+(`…/persons/{id}/documents`), an `account_requirement` to the account
+(`…/documents`). "A file uploaded without [X-Account-Id] belongs to your
+platform account and cannot be attached to a connected account", and a file
+attached where its purpose does not fit is refused.
+
+### Apps
+
+A Bachs app lets **another** business on Bachs connect with one click, and then
+calls the API as that business (docs.bachs.io/apps/*, read 2026-12-04).
+
+1. **Register the app** with `POST /bachs/paybox/apps`: `name` (3–40
+   characters, without "Bachs"), `redirect_uris` (up to 10), `scopes` (from
+   [Permissions](https://docs.bachs.io/api-reference/permissions)), and
+   optionally `webhook_url` and `webhook_events`. Each event needs its read
+   permission: `collection.*` needs `payments:read`, and so on, as Bachs'
+   table says. The answer has the `client_id` (`app_…`) and its client secret
+   (`appsk_test_…`), shown once.
+2. **Send the browser to** `/bachs/connect/oauth/authorize` with `client_id`,
+   `response_type=code`, `redirect_uri`, `state`, `code_challenge` and
+   `code_challenge_method=S256`. An unknown client or callback is `400` with no
+   redirect; anything else wrong goes back to the callback as an OAuth `error`.
+   The approval page lists the permissions and lets you pick a sandbox
+   business, or make a new one. **Allow** redirects with `code` and `state`;
+   **Cancel** with `error=access_denied`. A request lasts ten minutes.
+3. **Swap the code** at `/bachs/v1/connect/oauth/token` with your client secret
+   (HTTP Basic or `client_secret`, never both). The code works once within ten
+   minutes, and the PKCE verifier is checked. The answer is `account_id`,
+   `access_token` (`sk_sandbox_…`, one hour), `refresh_token`, `expires_in`,
+   `scope`, and, when the app has a webhook, `webhook_endpoint_id` and
+   `webhook_signing_secret`. That webhook belongs to the business and receives
+   the app's events that the approved permissions allow.
+4. **Call the API** with the access token. It runs as the business, with only
+   the approved permissions: anything else is `403 FORBIDDEN`, as is sending
+   `X-Account-Id` with it. An expired or ended token is `401`.
+5. **Refresh** with `grant_type=refresh_token`. You get a new pair; the old
+   pair stops, and the connection's end moves to 90 days from now. The same
+   refresh token sent twice at once is a reuse: one request gets the new pair,
+   the other gets `invalid_grant` and **ends the connection**, so the new pair
+   stops too. A client that retries a refresh must not send it in parallel.
+
+**The connected business is not a connected account.** It is a Bachs account
+of its own with no parent, so `X-Account-Id` cannot reach it, it is not in
+`GET /v1/accounts`, and the platform's `connect` webhook endpoints never see its
+events. Its money is its own pot, like a connected account's.
+
+**How a connection ends.** Every way sends `app.deauthorized` to that
+connection's webhook first, then the tokens stop:
+
+| How | `reason` |
+| --- | --- |
+| `POST /v1/connect/oauth/revoke`, a reused code, or a reused old refresh token | `app` |
+| The business approves the app again, or `POST /bachs/paybox/app-connections/{id}/disconnect` | `merchant` |
+| Nobody refreshed for 90 days (a scheduled job; `paybox time advance 91d` shows it) | `expired` |
+| `DELETE /bachs/paybox/apps/{client_id}` | `deleted` |
+| `POST /bachs/paybox/apps/{client_id}/suspend` | `suspended` |
+
+A deleted or suspended app's tokens answer `401` from the moment it is
+deleted or suspended, even for a connection that a refresh or a code exchange
+was creating at the same instant: that connection is ended too.
+
+The event goes only to that connection's webhook, which is narrowed to
+`app.deauthorized` afterwards rather than removed, so the last event and its
+retries still arrive. Its `organization_id` is the business and it has no
+`account` field, as Bachs' example shows.
+
+Not implemented for apps: a second client secret for rotation, "Asks for
+more access" on an existing connection, and **Copy to live** (paybox has no
+live mode).
+
+### Distribution and publishing
+
+From apps/create-an-app, apps/distribution, apps/publish and
+apps/reference/permissions, read 2026-12-26. All of it is dashboard work at
+Bachs with no API, so every route is emulator-only (see the table above).
+
+**Details** are set on `POST /bachs/paybox/apps` or `PATCH`: `icon` (a square
+PNG or an SVG, as a base64 data URI of 512 KB or less; only its type and size
+are kept), `description` (up to 300 characters), `website_url`,
+`privacy_url`, `terms_url`, `support_email`, `install_url` and
+`permission_reasons` (one per permission). An app starts **private**: "A new
+live app is private."
+
+**Publishing** runs Bachs' eight checks in order and answers each with
+`passed` and a message. All must pass for the app to become `unlisted` or
+`public`; otherwise it stays as it was and the checks stay on the app page,
+since Bachs "keeps showing it after a reload".
+
+| Check | In paybox |
+| --- | --- |
+| Owner | Always passes: the local platform business is verified. |
+| Details | As published: icon, description, support email, privacy and terms links. |
+| Links | Website, privacy and terms must be HTTPS on a public address (not loopback, private or `.local`). **paybox never loads them**; Bachs does. |
+| Name | No "Bachs", not another published app's name, and not a well-known payment or bank brand. **The brand list is paybox's** (Bachs publishes none): Stripe, Paystack, Flutterwave, PayPal, Mastercard and similar. Brands that are also everyday words (Square, Chase, Wise, Visa, Verve) are left out, so "Paper Chase" passes. |
+| Addresses | Every callback address and the install URL use HTTPS on a public address, so a `localhost` callback fails, as at Bachs. |
+| Webhook | The webhook gets a signed `app.webhook_test` through the same transport as every delivery, with a secret used once, and must answer 2xx. The envelope is Bachs'; its `data` (`{app_id}`) is paybox's, since Bachs publishes none. |
+| Money permissions | `payouts:write`, `refunds:write`, `transfers:write` and `balance:write` need a first live payment at least 90 days ago. **paybox has no live payments, so this always fails** for an app that asks for one; a private app keeps them. |
+| Permission reasons | 10 to 200 characters, no two the same, none just the permission's name. |
+
+**Editing a published app** re-runs the checks when the change touches the
+name, a link, the callback addresses, the permissions, the webhook or its
+events, and refuses a change that fails (`400`, the app unchanged). Removing a
+permission or an event never needs them. **Make private** takes effect at once.
+
+**The approval page** shows a private app with Bachs' warning ("This app is
+not published. Only install it if you trust …") and an unlisted or public one
+with **Verified business**, the description, and each permission's reason.
+
+**What visibility does not change in paybox.** "A sandbox app can only be
+installed by your own sandbox businesses", and every business in paybox is
+one of yours, so any app can be installed whatever its visibility. Bachs'
+daily link checks, which unpublish an app whose pages stop loading, are not
+run.
+
 ### Split payments
 
 A checkout's shape follows from what is sent (connect/split-payments):
@@ -1205,7 +1411,7 @@ cause. Where a choice was needed, the rule at the top of this file decided it.
 | `IDEMPOTENCY_CONFLICT` | Idempotency guide | Missing from the error reference | Returned, with no `doc_url` |
 | Subscribable events | Events overview and saved-card guide list `payment_method.saved` | `event_types` enum omits it | Enum |
 | Subscription item id | Spec: `si_…` | Subscriptions overview: `il_…` | `si_` |
-| `paused` | Spec enum: a status | Guides: "always in exactly one" of five, none `paused` | Never produced |
+| `paused` | Spec enum: a status | Guides: "always in exactly one" of five, none `paused` | Never produced by a Bachs endpoint; paybox's control API can set it |
 | Missing subscription | Spec: `404 NOT_FOUND` | Error reference: `SUBSCRIPTION_NOT_FOUND` | `NOT_FOUND` |
 | Downgrade under `none` | Proration table: "no charge, no credit" | Same page: credit "regardless of the proration_behavior" | No credit |
 | `next_billed_at` on a canceled subscription | Manage guide: cleared | `customer.subscription.deleted` example: still set | Cleared |
@@ -1245,3 +1451,5 @@ These are later phases of Bachs. They are not shortcuts.
 
 - Offering a product group at checkout (`SELECTION` sessions): the request has
   no field for it.
+- The app directory, publishing, client-secret rotation, and widening an
+  existing connection's permissions (see [Apps](#apps)).

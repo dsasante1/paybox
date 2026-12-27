@@ -136,6 +136,26 @@ export const createSubscriptionSchema = z.object({
   }),
 });
 
+/**
+ * `delivery-update-request` (2026Q4 bundle, `simulationTransferDeliveryUpdate`,
+ * read 2026-12-04). The ordering and membership rules are checked in the route,
+ * because Wise answers them with its own `simulation-error` shapes.
+ */
+export const DELIVERY_UPDATES = [
+  'partner_accepted',
+  'recipient_provider_accepted',
+  'scheme_settled',
+  'account_credited',
+  'funds_available',
+] as const;
+
+export const deliveryUpdateSchema = z.object({
+  scheme: z.enum(['sepa_instant_credit_transfer']).nullable().optional(),
+  delivery_update_path: z.array(z.enum(DELIVERY_UPDATES)).optional(),
+  delivery_update: z.enum(DELIVERY_UPDATES).optional(),
+  estimated_delivery_at: z.string().datetime({ offset: true }).nullable().optional(),
+});
+
 export const ratesQuerySchema = z.object({
   source: currency.optional(),
   target: currency.optional(),

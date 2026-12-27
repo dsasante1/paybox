@@ -57,7 +57,7 @@ describe('the response envelope', () => {
   it('uses a boolean status, unlike Flutterwave’s string', async () => {
     const body = (
       await post(`${API}/charges/initialize`, {
-        reference: 'env-1',
+        reference: 'env-1-0001',
         amount: 6000,
         currency: 'NGN',
         customer,
@@ -67,12 +67,12 @@ describe('the response envelope', () => {
     expect(body.status).toBe(true);
     expect(typeof body.status).toBe('boolean');
     expect(body.message).toBe('Charge created successfully');
-    expect(body.data.checkout_url).toContain('/kora/checkout/env-1');
+    expect(body.data.checkout_url).toContain('/kora/checkout/env-1-0001');
   });
 
   it('reports errors in the same envelope', async () => {
     const response = await post(`${API}/charges/initialize`, {
-      reference: 'env-2',
+      reference: 'env-2-0001',
       amount: 100,
       currency: 'ZZZ',
       customer,
@@ -84,16 +84,16 @@ describe('the response envelope', () => {
 
   it('converts major units once, at the boundary', async () => {
     await post(`${API}/charges/initialize`, {
-      reference: 'major-1',
+      reference: 'major-1-0001',
       amount: 75.5,
       currency: 'NGN',
       customer,
     });
 
-    const stored = await context.storage.payments.byReference('kora', 'major-1');
+    const stored = await context.storage.payments.byReference('kora', 'major-1-0001');
     expect(stored?.amount).toBe(7_550);
 
-    const body = (await get(`${API}/charges/major-1`)).json();
+    const body = (await get(`${API}/charges/major-1-0001`)).json();
     expect(body.data.amount).toBe('75.50');
   });
 });
@@ -131,8 +131,8 @@ describe('card charges', () => {
     card: { number, cvv: '564', expiry_month: '09', expiry_year: '32' },
   });
 
-  it('steps up through an OTP, as Kora always does', async () => {
-    const body = (await post(`${API}/charges/card`, cardBody(SUCCEEDS, 'card-1'))).json();
+  it('steps up through an OTP, the step-up paybox models', async () => {
+    const body = (await post(`${API}/charges/card`, cardBody(SUCCEEDS, 'card-1-0001'))).json();
 
     expect(body.message).toBe('Charge in progress');
     expect(body.data.status).toBe('processing');
@@ -140,10 +140,18 @@ describe('card charges', () => {
     expect(body.data.transaction_reference).toMatch(/^KPY-CA-/);
   });
 
+  it('refuses a reference shorter than eight characters', async () => {
+    // "The reference must be at least 8 characters long" (card and
+    // mobile-money guides, read 2026-12-04).
+    const card = await post(`${API}/charges/card`, cardBody(SUCCEEDS, 'short-1'));
+    expect(card.statusCode).toBe(400);
+    expect(card.json().status).toBe(false);
+  });
+
   it('settles once the OTP is authorized', async () => {
-    await post(`${API}/charges/card`, cardBody(SUCCEEDS, 'card-2'));
+    await post(`${API}/charges/card`, cardBody(SUCCEEDS, 'card-2-0001'));
     const authorized = (
-      await post(`${API}/charges/card/authorize`, { reference: 'card-2', authorization: { otp: '123456' } })
+      await post(`${API}/charges/card/authorize`, { reference: 'card-2-0001', authorization: { otp: '123456' } })
     ).json();
 
     expect(authorized.data.status).toBe('success');
@@ -152,9 +160,9 @@ describe('card charges', () => {
   });
 
   it('fails on the instruments that should fail', async () => {
-    await post(`${API}/charges/card`, cardBody(NO_FUNDS, 'card-3'));
+    await post(`${API}/charges/card`, cardBody(NO_FUNDS, 'card-3-0001'));
     const authorized = (
-      await post(`${API}/charges/card/authorize`, { reference: 'card-3', authorization: { otp: '123456' } })
+      await post(`${API}/charges/card/authorize`, { reference: 'card-3-0001', authorization: { otp: '123456' } })
     ).json();
 
     expect(authorized.data.status).toBe('failed');
@@ -162,16 +170,16 @@ describe('card charges', () => {
   });
 
   it('refuses to authorize a charge that is not waiting', async () => {
-    await post(`${API}/charges/card`, cardBody(SUCCEEDS, 'card-4'));
-    await post(`${API}/charges/card/authorize`, { reference: 'card-4' });
-    const again = await post(`${API}/charges/card/authorize`, { reference: 'card-4' });
+    await post(`${API}/charges/card`, cardBody(SUCCEEDS, 'card-4-0001'));
+    await post(`${API}/charges/card/authorize`, { reference: 'card-4-0001' });
+    const again = await post(`${API}/charges/card/authorize`, { reference: 'card-4-0001' });
 
     expect(again.statusCode).toBe(400);
   });
 
   it('never stores the card number', async () => {
-    await post(`${API}/charges/card`, cardBody(SUCCEEDS, 'card-5'));
-    const stored = await context.storage.payments.byReference('kora', 'card-5');
+    await post(`${API}/charges/card`, cardBody(SUCCEEDS, 'card-5-0001'));
+    const stored = await context.storage.payments.byReference('kora', 'card-5-0001');
 
     expect(JSON.stringify(stored)).not.toContain(SUCCEEDS);
     expect(stored?.paymentMethodDetails.last4).toBe('0000');
@@ -181,7 +189,7 @@ describe('card charges', () => {
 describe('the encrypted charge_data', () => {
   it('accepts an AES-encrypted payload, as the SDKs send', async () => {
     const charge_data = encryptChargeData(key(), {
-      reference: 'enc-1',
+      reference: 'enc-1-0001',
       amount: 500,
       currency: 'NGN',
       customer,
@@ -190,12 +198,12 @@ describe('the encrypted charge_data', () => {
 
     const body = (await post(`${API}/charges/card`, { charge_data })).json();
     expect(body.status).toBe(true);
-    expect(body.data.reference).toBe('enc-1');
+    expect(body.data.reference).toBe('enc-1-0001');
   });
 
   it('answers a bad payload in Kora’s own words', async () => {
     const charge_data = encryptChargeData('a-different-secret-key-entirely', {
-      reference: 'enc-2',
+      reference: 'enc-2-0001',
       amount: 500,
       customer,
       card: { number: SUCCEEDS },
@@ -213,7 +221,7 @@ describe('bank transfer', () => {
   it('mints a virtual account and stays pending until money arrives', async () => {
     const body = (
       await post(`${API}/charges/bank-transfer`, {
-        reference: 'bt-1',
+        reference: 'bt-1-0001',
         amount: 1500,
         currency: 'NGN',
         account_name: 'Demo account',
@@ -234,7 +242,7 @@ describe('mobile money', () => {
   it('is a three-call flow: charge, OTP, then the handset prompt', async () => {
     const first = (
       await post(`${API}/charges/mobile-money`, {
-        reference: 'momo-1',
+        reference: 'momo-1-0001',
         amount: 701,
         currency: 'GHS',
         customer,
@@ -246,7 +254,7 @@ describe('mobile money', () => {
     expect(first.data.auth_model).toBe('OTP');
 
     const second = (
-      await post(`${API}/charges/mobile-money/authorize`, { reference: 'momo-1', token: '123456' })
+      await post(`${API}/charges/mobile-money/authorize`, { reference: 'momo-1-0001', token: '123456' })
     ).json();
 
     // The OTP is not the end of it: an STK prompt goes to the handset next.
@@ -255,7 +263,7 @@ describe('mobile money', () => {
 
     const third = (
       await post(`${API}/charges/mobile-money/sandbox/authorize-stk`, {
-        reference: 'momo-1',
+        reference: 'momo-1-0001',
         pin: '1234',
       })
     ).json();
@@ -268,17 +276,17 @@ describe('mobile money', () => {
 describe('querying a charge', () => {
   it('finds it by the merchant reference or Kora’s own', async () => {
     await post(`${API}/charges/initialize`, {
-      reference: 'q-1',
+      reference: 'q-1-0001',
       amount: 1000,
       currency: 'NGN',
       customer,
     });
 
-    const byRef = (await get(`${API}/charges/q-1`)).json();
+    const byRef = (await get(`${API}/charges/q-1-0001`)).json();
     expect(byRef.message).toBe('Charge retrieved successfully');
 
     const byKoraRef = (await get(`${API}/charges/${byRef.data.transaction_reference}`)).json();
-    expect(byKoraRef.data.reference).toBe('q-1');
+    expect(byKoraRef.data.reference).toBe('q-1-0001');
   });
 
   it('404s for an unknown reference', async () => {
@@ -288,7 +296,7 @@ describe('querying a charge', () => {
   });
 
   it('refuses a duplicate reference', async () => {
-    const body = { reference: 'dup-1', amount: 100, currency: 'NGN', customer };
+    const body = { reference: 'dup-1-0001', amount: 100, currency: 'NGN', customer };
     await post(`${API}/charges/initialize`, body);
     const again = await post(`${API}/charges/initialize`, body);
 
@@ -300,19 +308,19 @@ describe('querying a charge', () => {
 describe('refunds', () => {
   it('refunds a settled charge', async () => {
     await post(`${API}/charges/card`, {
-      reference: 'ref-1',
+      reference: 'ref-1-0001',
       amount: 200,
       currency: 'NGN',
       customer,
       card: { number: SUCCEEDS, cvv: '564', expiry_month: '09', expiry_year: '32' },
     });
-    await post(`${API}/charges/card/authorize`, { reference: 'ref-1' });
+    await post(`${API}/charges/card/authorize`, { reference: 'ref-1-0001' });
 
     const refund = (
       await post(`${API}/refunds/initiate`, {
-        payment_reference: 'ref-1',
+        payment_reference: 'ref-1-0001',
         amount: 100,
-        reference: 'RFD-1',
+        reference: 'RFD-1-0001',
         reason: 'Customer request',
       })
     ).json();
@@ -324,14 +332,14 @@ describe('refunds', () => {
 
   it('lists refunds under Kora’s has_more envelope', async () => {
     await post(`${API}/charges/card`, {
-      reference: 'ref-2',
+      reference: 'ref-2-0001',
       amount: 200,
       currency: 'NGN',
       customer,
       card: { number: SUCCEEDS, cvv: '564' },
     });
-    await post(`${API}/charges/card/authorize`, { reference: 'ref-2' });
-    await post(`${API}/refunds/initiate`, { payment_reference: 'ref-2', amount: 50 });
+    await post(`${API}/charges/card/authorize`, { reference: 'ref-2-0001' });
+    await post(`${API}/refunds/initiate`, { payment_reference: 'ref-2-0001', amount: 50 });
 
     const body = (await get(`${API}/refunds`)).json();
     expect(body.data.has_more).toBe(false);
@@ -343,7 +351,7 @@ describe('payouts', () => {
   it('disburses to a bank account', async () => {
     const body = (
       await post(`${API}/transactions/disburse`, {
-        reference: 'po-1',
+        reference: 'po-1-0001',
         destination: {
           type: 'bank_account',
           amount: 1000,
@@ -364,7 +372,7 @@ describe('payouts', () => {
   it('disburses to mobile money', async () => {
     const body = (
       await post(`${API}/transactions/disburse`, {
-        reference: 'po-2',
+        reference: 'po-2-0001',
         destination: {
           type: 'mobile_money',
           amount: 100,
@@ -380,7 +388,7 @@ describe('payouts', () => {
 
   it('refuses a payout the balance cannot cover', async () => {
     const response = await post(`${API}/transactions/disburse`, {
-      reference: 'po-3',
+      reference: 'po-3-0001',
       destination: {
         type: 'bank_account',
         amount: 9_999_999,
@@ -395,7 +403,7 @@ describe('payouts', () => {
 
   it('is retrievable by reference', async () => {
     await post(`${API}/transactions/disburse`, {
-      reference: 'po-4',
+      reference: 'po-4-0001',
       destination: {
         type: 'bank_account',
         amount: 500,
@@ -404,9 +412,9 @@ describe('payouts', () => {
       },
     });
 
-    const body = (await get(`${API}/transactions/po-4`)).json();
+    const body = (await get(`${API}/transactions/po-4-0001`)).json();
     expect(body.message).toBe('Transaction retrieved successfully');
-    expect(body.data.reference).toBe('po-4');
+    expect(body.data.reference).toBe('po-4-0001');
   });
 });
 
@@ -415,7 +423,7 @@ describe('virtual bank accounts', () => {
     const created = (
       await post(`${API}/virtual-bank-account`, {
         account_name: 'Ada Lovelace',
-        account_reference: 'vba-1',
+        account_reference: 'vba-1-0001',
         permanent: true,
         customer,
       })
@@ -424,15 +432,15 @@ describe('virtual bank accounts', () => {
     expect(created.data.account_number).toMatch(/^\d{10}$/);
     expect(created.data.account_status).toBe('active');
 
-    const read = (await get(`${API}/virtual-bank-account/vba-1`)).json();
-    expect(read.data.account_reference).toBe('vba-1');
+    const read = (await get(`${API}/virtual-bank-account/vba-1-0001`)).json();
+    expect(read.data.account_reference).toBe('vba-1-0001');
   });
 
   it('credits one through Kora’s own sandbox endpoint', async () => {
     const created = (
       await post(`${API}/virtual-bank-account`, {
         account_name: 'Ada Lovelace',
-        account_reference: 'vba-2',
+        account_reference: 'vba-2-0001',
         customer,
       })
     ).json();
@@ -470,13 +478,13 @@ describe('webhooks', () => {
   it('distinguishes success from failure by event name', async () => {
     await endpoint();
     await post(`${API}/charges/card`, {
-      reference: 'wh-1',
+      reference: 'wh-1-0001',
       amount: 200,
       currency: 'NGN',
       customer,
       card: { number: SUCCEEDS, cvv: '564' },
     });
-    await post(`${API}/charges/card/authorize`, { reference: 'wh-1' });
+    await post(`${API}/charges/card/authorize`, { reference: 'wh-1-0001' });
     await advance('30s');
 
     const events = transport.sent.map((r) => JSON.parse(r.body).event as string);
@@ -488,13 +496,13 @@ describe('webhooks', () => {
   it('sends charge.failed for a decline', async () => {
     await endpoint();
     await post(`${API}/charges/card`, {
-      reference: 'wh-2',
+      reference: 'wh-2-0001',
       amount: 200,
       currency: 'NGN',
       customer,
       card: { number: DECLINES, cvv: '564' },
     });
-    await post(`${API}/charges/card/authorize`, { reference: 'wh-2' });
+    await post(`${API}/charges/card/authorize`, { reference: 'wh-2-0001' });
     await advance('30s');
 
     const events = transport.sent.map((r) => JSON.parse(r.body).event as string);
@@ -504,13 +512,13 @@ describe('webhooks', () => {
   it('signs only the data object, hex-encoded', async () => {
     await endpoint();
     await post(`${API}/charges/card`, {
-      reference: 'wh-3',
+      reference: 'wh-3-0001',
       amount: 200,
       currency: 'NGN',
       customer,
       card: { number: SUCCEEDS, cvv: '564' },
     });
-    await post(`${API}/charges/card/authorize`, { reference: 'wh-3' });
+    await post(`${API}/charges/card/authorize`, { reference: 'wh-3-0001' });
     await advance('30s');
 
     const sent = transport.sent[0];
@@ -527,7 +535,7 @@ describe('webhooks', () => {
     // A real property of Kora's scheme, reproduced rather than improved on:
     // signing only `data` means the event name is not covered, so the same
     // signature verifies under a different event.
-    const data = { reference: 'x', amount: '100.00', status: 'success' };
+    const data = { reference: 'x-0001', amount: '100.00', status: 'success' };
     const signature = signKoraData(data, 'sk_test_key');
 
     expect(verifyKoraSignature(data, signature, 'sk_test_key')).toBe(true);

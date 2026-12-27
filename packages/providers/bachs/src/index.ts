@@ -48,3 +48,4 @@ export { BachsTreasury, BACHS_PAYOUT_ADVANCE_JOB, BACHS_PAYOUT_SCHEDULE_JOB } fr
 export { BachsDisputes } from './disputes.js';
 export { bachsPlugin, registerBachs, type BachsPluginOptions } from './routes.js';
 export { BACHS_COVERAGE } from './coverage.js';
+export { BachsApps, BACHS_APP_EXPIRE_JOB } from './apps.js';

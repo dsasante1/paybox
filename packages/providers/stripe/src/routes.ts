@@ -19,6 +19,9 @@ import { expandFormBody, formBoolean } from './form.js';
 import { applyExpansions, assertExpandDepth, expandPaths } from './expand.js';
 import { assertStripeCredentials } from './auth.js';
 import { toStripeError } from './errors.js';
+import { ENDIVE, addPaymentRecord, isAtLeast, refuseEndiveRemovals, refuseUiMode, requestApiVersion } from './version.js';
+import { clearPause, markResumeOnSuccess, readPause, recordPause } from './pause.js';
+import { pauseLock, withLock } from './locks.js';
 import { maskedInstrumentIdentifier, stripeInstrumentResolver } from './instruments.js';
 import { stripeAuthorizationMinter, stripeInstrumentDraft } from './authorization.js';
 import { fromStripeRecurring, fromStripeStatus } from './status.js';
@@ -61,6 +64,8 @@ import {
   setupIntentCreateSchema,
   setupIntentUpdateSchema,
   subscriptionCancelSchema,
+  subscriptionPauseSchema,
+  subscriptionResumeSchema,
   subscriptionCreateSchema,
   subscriptionItemCreateSchema,
   subscriptionItemDeleteSchema,
@@ -418,12 +423,32 @@ export const stripePlugin: FastifyPluginAsync<StripePluginOptions> = async (
     return applyExpansions(payload, paths, loadExpandable);
   });
 
+  /**
+   * Endive's `payment_record` on every PaymentIntent a response carries
+   * (top level, in a list, or expanded inside another object).
+   *
+   * Stripe: "ID of the Payment Record object created by this PaymentIntent",
+   * and its Payment Records guide says Stripe "automatically creates a
+   * PaymentRecord for each PaymentIntent" only "if you've enabled
+   * Orchestration". paybox's account has no Orchestration, so the field is
+   * always `null`. It exists from Endive on, so a request on the account's
+   * own version (Dahlia) does not see it. Registered after the expansion
+   * hook so an expanded intent gets it too.
+   */
+  fastify.addHook('preSerialization', async (request, reply, payload) => {
+    if (payload === null || typeof payload !== 'object' || reply.statusCode >= 400) return payload;
+    if (!isAtLeast(requestApiVersion(request), ENDIVE)) return payload;
+    addPaymentRecord(payload);
+    return payload;
+  });
+
   /* ---------------------------------------------------------------- *
    * PaymentIntents
    * ---------------------------------------------------------------- */
 
   fastify.post('/v1/payment_intents', async (request, reply) => {
     authenticate(request);
+    refuseEndiveRemovals(request);
     const body = paymentIntentCreateSchema.parse(request.body);
     const currency = body.currency.toUpperCase();
     if (!isSupportedCurrency(currency)) {
@@ -505,6 +530,7 @@ export const stripePlugin: FastifyPluginAsync<StripePluginOptions> = async (
     '/v1/payment_intents/:intent/confirm',
     async (request, reply) => {
       authenticate(request);
+      refuseEndiveRemovals(request);
       const body = paymentIntentConfirmSchema.parse(request.body ?? {});
       const payment = await loadPayment(request.params.intent);
 
@@ -583,6 +609,7 @@ export const stripePlugin: FastifyPluginAsync<StripePluginOptions> = async (
     '/v1/payment_intents/:intent',
     async (request, reply) => {
       authenticate(request);
+      refuseEndiveRemovals(request);
       const body = paymentIntentUpdateSchema.parse(request.body ?? {});
       const payment = await loadPayment(request.params.intent);
       // Only metadata-ish fields are updatable here; amount and currency are
@@ -1378,6 +1405,7 @@ export const stripePlugin: FastifyPluginAsync<StripePluginOptions> = async (
 
   fastify.post('/v1/setup_intents', async (request, reply) => {
     authenticate(request);
+    refuseEndiveRemovals(request);
     const body = setupIntentCreateSchema.parse(request.body ?? {});
     const customer = body.customer ? await loadCustomer(body.customer) : null;
     const instrument = await setupInstrument(body);
@@ -1461,6 +1489,7 @@ export const stripePlugin: FastifyPluginAsync<StripePluginOptions> = async (
     '/v1/setup_intents/:intent',
     async (request, reply) => {
       authenticate(request);
+      refuseEndiveRemovals(request);
       const body = setupIntentUpdateSchema.parse(request.body ?? {});
       const setup = await loadSetup(request.params.intent);
       const updated = await storage.instrumentSetups.update(setup.id, {
@@ -1706,6 +1735,7 @@ export const stripePlugin: FastifyPluginAsync<StripePluginOptions> = async (
     }
 
     return serializeSubscription(subscription, {
+      pause: await readPause(storage, subscription.id),
       plan,
       product: plan?.productId ? await storage.products.byId(plan.productId) : null,
       customer: await storage.customers.byId(subscription.customerId),
@@ -1916,6 +1946,88 @@ export const stripePlugin: FastifyPluginAsync<StripePluginOptions> = async (
     }
 
     return reply.send(await decorateSubscription(await loadSubscription(request.params.id)));
+  });
+
+  /**
+   * `POST /v1/subscriptions/{id}/pause` (2026-09-30.endive). "A paused
+   * subscription does not generate invoices and will not advance to new
+   * billing periods." The core stops its renewals; resuming restarts them.
+   */
+  fastify.post<{ Params: { id: string } }>('/v1/subscriptions/:id/pause', async (request, reply) => {
+    authenticate(request);
+    subscriptionPauseSchema.parse(request.body ?? {});
+    const target = await loadSubscription(request.params.id);
+    return withLock(pauseLock(target.id), async () => {
+      const subscription = await loadSubscription(request.params.id);
+      if (subscription.status === 'paused') {
+        throw new PayboxError('invalid_state_transition', 'This subscription is already paused.');
+      }
+      // Recorded first because the `paused` event's payload reads it; cleared
+      // again if the state machine refuses the move (from non_renewing, say).
+      await recordPause(storage, subscription.id, { at: clock.nowISO(), reason: 'pause_requested' });
+      try {
+        await engine.transitionSubscription(subscription.id, 'paused');
+      } catch (error) {
+        await clearPause(storage, subscription.id);
+        throw error;
+      }
+      return reply.send(await decorateSubscription(await loadSubscription(request.params.id)));
+    });
+  });
+
+  /**
+   * `POST /v1/subscriptions/{id}/resume`.
+   *
+   * `billing_cycle_anchor: now` (the default) starts a new period at once, so
+   * the resumption invoice is raised and charged immediately. `unchanged`
+   * keeps the original cadence and resumes at the next period boundary, with
+   * no proration for the paused time. `resume_on_payment_success` puts the
+   * subscription back to `paused` if that first charge fails.
+   */
+  fastify.post<{ Params: { id: string } }>('/v1/subscriptions/:id/resume', async (request, reply) => {
+    authenticate(request);
+    const body = subscriptionResumeSchema.parse(request.body ?? {});
+    const target = await loadSubscription(request.params.id);
+    return withLock(pauseLock(target.id), async () => {
+      const subscription = await loadSubscription(request.params.id);
+      if (subscription.status !== 'paused') {
+        throw new PayboxError(
+          'invalid_state_transition',
+          'Only a paused subscription can be resumed.',
+        );
+      }
+      const anchor =
+        typeof body.billing_cycle_anchor === 'object'
+          ? body.billing_cycle_anchor.type
+          : (body.billing_cycle_anchor ?? 'now');
+
+      let nextPaymentDate = clock.nowISO();
+      if (anchor === 'now') {
+        await storage.subscriptions.update(subscription.id, {
+          currentPeriodStart: nextPaymentDate,
+          updatedAt: nextPaymentDate,
+        });
+      } else {
+        const plan = await storage.plans.byId(subscription.planId);
+        if (!plan) throw new PayboxError('not_found', 'The subscription has no plan.');
+        let boundary = subscription.currentPeriodStart;
+        // The first period boundary after now, on the original cycle.
+        while (Date.parse(boundary) <= clock.now()) {
+          boundary = addInterval(boundary, plan.interval, plan.intervalCount ?? 1);
+        }
+        nextPaymentDate = boundary;
+      }
+
+      await clearPause(storage, subscription.id);
+      if (body.payment_behavior === 'resume_on_payment_success' && anchor === 'now') {
+        await markResumeOnSuccess(storage, subscription.id, clock.nowISO());
+      }
+      const resumed = await engine.transitionSubscription(subscription.id, 'active', {
+        nextPaymentDate,
+      });
+      await subscriptions.start(resumed);
+      return reply.send(await decorateSubscription(await loadSubscription(request.params.id)));
+    });
   });
 
   /** Immediate cancellation. Stripe's DELETE, which its SDKs still use. */
@@ -2509,7 +2621,9 @@ export const stripePlugin: FastifyPluginAsync<StripePluginOptions> = async (
 
   fastify.post('/v1/checkout/sessions', async (request, reply) => {
     authenticate(request);
+    refuseEndiveRemovals(request);
     const body = checkoutSessionCreateSchema.parse(request.body);
+    refuseUiMode(body.ui_mode);
 
     if (body.mode === 'setup') {
       throw new PayboxError(
@@ -2594,6 +2708,9 @@ export const stripePlugin: FastifyPluginAsync<StripePluginOptions> = async (
         ...(body.cancel_url ? { cancel_url: body.cancel_url } : {}),
         ...(body.customer_email ? { customer_email: body.customer_email } : {}),
         ...(body.client_reference_id ? { client_reference_id: body.client_reference_id } : {}),
+        ...(body.allowed_payment_method_types
+          ? { allowed_payment_method_types: body.allowed_payment_method_types }
+          : {}),
       },
       status: 'created',
       // Stripe expires an unpaid session; modelling it is what lets

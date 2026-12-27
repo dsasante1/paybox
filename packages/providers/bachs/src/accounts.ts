@@ -358,6 +358,33 @@ export function serializeAccount(
     updated_at: account.updatedAt,
     responsibilities: detail ? { fees: { collector: account.collector } } : null,
     configuration: detail ? Object.fromEntries(account.personas.map((persona) => [persona, {}])) : null,
+    dashboard: account.dashboard ?? 'none',
+    dashboard_features: dashboardFeaturesOf(account),
+    dashboard_access: account.dashboardAccess ?? 'not_invited',
+  };
+}
+
+const DASHBOARD_ORDER = ['none', 'light', 'full'] as const;
+
+/** "You can raise an account to any higher mode. You cannot lower it." */
+export function isLowering(from: StoredAccount['dashboard'], to: 'none' | 'light' | 'full'): boolean {
+  return DASHBOARD_ORDER.indexOf(to) < DASHBOARD_ORDER.indexOf(from ?? 'none');
+}
+
+/**
+ * "All five switches. `view_payments` is `true` in `light` and `full` mode. In
+ * `none` mode every switch reads `false`, because nobody logs in; the switches
+ * you set come back if you raise the mode."
+ */
+export function dashboardFeaturesOf(account: StoredAccount) {
+  const on = (account.dashboard ?? 'none') !== 'none';
+  const set = account.dashboardFeatures ?? {};
+  return {
+    view_payments: on,
+    payout_schedule: on && (set.payout_schedule ?? false),
+    manual_payouts: on && (set.manual_payouts ?? false),
+    change_payout_destination: on && (set.change_payout_destination ?? false),
+    refunds: on && (set.refunds ?? false),
   };
 }
 

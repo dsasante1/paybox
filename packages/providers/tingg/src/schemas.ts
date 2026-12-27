@@ -87,9 +87,39 @@ export const checkoutRequestSchema = z.object(checkoutBase);
  */
 export const checkoutChargeSchema = z.object({
   ...checkoutBase,
-  is_offline: z.boolean().optional(),
+  // The reference page now marks these required for `checkout-charge`, where
+  // the express-checkout table leaves them optional (combined-checkout-charge,
+  // updated 2026-11-24, read 2026-12-04). Enforced here so a payload Tingg
+  // would refuse is refused locally too.
+  customer_email: z.string().email(),
+  due_date: z.string().min(1),
+  invoice_number: z.string().min(1),
+  request_description: z.string().min(1).max(100),
+  is_offline: z.boolean(),
+  payment_option_code: z.string().min(1),
   national_id: z.string().optional(),
   passport_number: z.string().optional(),
+});
+
+/**
+ * `simulation/request` -- Tingg's own sandbox step that pays a charged request
+ * (docs.tingg.africa/reference/simulate-payment, updated 2026-11-24, read
+ * 2026-12-04). Required and optional exactly as that table states.
+ */
+export const simulationRequestSchema = z.object({
+  customer_name: z.string().min(1),
+  msisdn: z.string().min(1),
+  account_number: z.string().min(1).max(15),
+  country_code: z.string().optional(),
+  currency_code: z.string().length(3),
+  client_code: z.string().optional(),
+  merchant_transaction_id: z.string().min(1).max(100),
+  checkout_request_id: z.union([z.string(), z.number()]).optional(),
+  amount: majorAmount,
+  narration: z.string().min(1).max(255),
+  service_code: z.string().min(1),
+  // "Static value of mobile".
+  payment_mode: z.literal('mobile'),
 });
 
 /** `charge/request` -- post a charge against a checkout that already exists. */

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { PayboxError } from '@paybox/shared';
 
 /**
@@ -109,11 +110,26 @@ export const CASH_INSTRUMENTS = [
   { value: 'cheque', label: 'Cheque' },
 ] as const;
 
-export const BRANCH_PAYMENT_METHODS = [
+/**
+ * Branches where a cash deposit can be made, by bank.
+ *
+ * As of 2026-12-04 Quid's `PublicCheckoutOptions` lists branches under each
+ * bank (`banks[].branches`, each a `BranchOption`), and `branch_payment_methods`
+ * became plain value/label choices. The contents are still unpublished, so
+ * these branches are paybox's own.
+ */
+export const DEPOSIT_BRANCHES = [
   { id: 'accra-central', name: 'Accra Central', code: 'ACC-001' },
   { id: 'kumasi-adum', name: 'Kumasi Adum', code: 'KSI-001' },
   { id: 'takoradi-market-circle', name: 'Takoradi Market Circle', code: 'TDI-001' },
 ] as const;
+
+/** A stable v4-shaped UUID for a slug: `BranchOption.id` and a bank's `id` are UUIDs. */
+export function optionUuid(slug: string): string {
+  const hex = createHash('sha256').update(`quiddpay-option:${slug}`).digest('hex');
+  const variant = '89ab'[parseInt(hex[16] as string, 16) % 4];
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
 
 /**
  * The payout fee, in pesewas.

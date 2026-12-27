@@ -412,6 +412,8 @@ const lineItem = z.object({
 
 export const checkoutSessionCreateSchema = z.object({
   mode: z.enum(['payment', 'setup', 'subscription']).default('payment'),
+  // Endive's enum. Only `hosted_page` is served; see `refuseUiMode`.
+  ui_mode: z.enum(['elements', 'embedded_page', 'form', 'hosted_page']).optional(),
   success_url: z.string().optional(),
   cancel_url: z.string().optional(),
   return_url: z.string().optional(),
@@ -422,6 +424,9 @@ export const checkoutSessionCreateSchema = z.object({
   currency: z.string().min(3).max(3).optional(),
   metadata,
   expires_at: z.union([z.number(), z.string()]).optional(),
+  // Added in 2026-09-30.endive, replacing `payment_method_types`: a filter on
+  // the eligible methods rather than a static list.
+  allowed_payment_method_types: z.array(z.string()).optional(),
 });
 
 /** The hosted page's own form. Not a Stripe API shape. */
@@ -514,6 +519,35 @@ export const subscriptionItemUpdateSchema = z.object({
 
 export const subscriptionItemDeleteSchema = z.object({
   proration_behavior: prorationBehavior,
+});
+
+/**
+ * `POST /v1/subscriptions/{id}/pause` (2026-09-30.endive). `bill_for` and
+ * `invoicing_behavior` settle usage and unused time; paybox meters no usage
+ * and prorates nothing on a pause, so both are accepted and have no effect.
+ */
+export const subscriptionPauseSchema = z.object({
+  type: z.literal('subscription').optional(),
+  invoicing_behavior: z.enum(['invoice', 'pending_invoice_item']).optional(),
+  bill_for: z.record(z.string(), z.unknown()).optional(),
+  expand: z.array(z.string()).optional(),
+});
+
+/**
+ * `POST /v1/subscriptions/{id}/resume`. `billing_cycle_anchor` is a string on
+ * Dahlia (`now | unchanged`) and `{ type }` on Endive; both are accepted.
+ */
+export const subscriptionResumeSchema = z.object({
+  billing_cycle_anchor: z
+    .union([
+      z.enum(['now', 'unchanged']),
+      z.object({ type: z.enum(['now', 'unchanged']) }),
+    ])
+    .optional(),
+  payment_behavior: z.enum(['resume_on_payment_attempt', 'resume_on_payment_success']).optional(),
+  proration_behavior: z.enum(['always_invoice', 'create_prorations', 'none']).optional(),
+  proration_date: z.union([z.number(), z.string()]).optional(),
+  expand: z.array(z.string()).optional(),
 });
 
 export const subscriptionCancelSchema = z.object({

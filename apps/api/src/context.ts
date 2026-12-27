@@ -37,6 +37,7 @@ import {
   toPaystackStatus,
 } from '@paybox/paystack';
 import {
+  StripeResumeWatcher,
   StripeWebhookFormatter,
   generateStripeKeys,
   stripeAuthorizationMinter,
@@ -52,6 +53,8 @@ import {
 import {
   BACHS_CHECKOUT_EXPIRE_JOB,
   BACHS_SUBSCRIPTION_RENEW_JOB,
+  BACHS_APP_EXPIRE_JOB,
+  BachsApps,
   BACHS_SUBSCRIPTION_RETRY_JOB,
   BachsBilling,
   BachsDisputes,
@@ -71,7 +74,13 @@ import {
   toTinggStatus,
   type TinggCredentials,
 } from '@paybox/tingg';
-import { WewireWebhookFormatter, generateWewireKeys } from '@paybox/wewire';
+import {
+  WEWIRE_ACCOUNT_PROVISION_JOB,
+  WEWIRE_KYC_REVIEW_JOB,
+  WewireOnboarding,
+  WewireWebhookFormatter,
+  generateWewireKeys,
+} from '@paybox/wewire';
 import { WiseWebhookFormatter, generateWiseKeys } from '@paybox/wise';
 import type { PayboxConfig } from './config.js';
 import { PayboxLogger, type LogEntry } from './logger.js';
@@ -119,7 +128,7 @@ export interface PayboxContext {
   /** WeWire has one key, sent verbatim in `ww-api-key`. */
   wewireKeys: { secretKey: string };
   /** Wise uses a bearer token; its webhooks are RSA-signed, not shared-secret. */
-  wiseKeys: { apiToken: string };
+  wiseKeys: { apiToken: string; hmacSecret: string };
   /**
    * Bachs has one secret key; webhook signing secrets are per endpoint and
    * minted when one is registered. The organization id is what every Bachs
@@ -487,8 +496,22 @@ export async function buildContext(options: BuildContextOptions): Promise<Paybox
     recovery: config.bachs.subscriptionRecovery,
   });
   scheduler.register(BACHS_SUBSCRIPTION_RENEW_JOB, bachsBilling.handleRenewJob);
+  // Bachs app connections that nobody refreshed for 90 days end (apps.ts).
+  const bachsApps = new BachsApps({ engine, storage, clock, ids });
+  scheduler.register(BACHS_APP_EXPIRE_JOB, bachsApps.handleExpireJob);
   scheduler.register(BACHS_SUBSCRIPTION_RETRY_JOB, bachsBilling.handleRetryJob);
+  // WeWire's sandbox reviews a business a few seconds after it reaches
+  // IN_REVIEW, and provisions a virtual account in steps (onboarding.ts).
+  // The plugin builds its own WewireOnboarding; all its state is in storage.
+  const wewireOnboarding = new WewireOnboarding({ engine, storage, clock, ids });
+  scheduler.register(WEWIRE_KYC_REVIEW_JOB, wewireOnboarding.handleReviewJob);
+  scheduler.register(WEWIRE_ACCOUNT_PROVISION_JOB, wewireOnboarding.handleProvisionJob);
   bus.on('payment.successful', bachsBilling.onPaymentSuccessful);
+  // Stripe's `resume_on_payment_success`: a resumed subscription whose first
+  // charge fails goes back to `paused` (providers/stripe/src/pause.ts).
+  const stripeResume = new StripeResumeWatcher({ storage, engine, now: () => clock.nowISO() });
+  bus.on('subscription.attention', stripeResume.onSubscriptionAttention);
+  bus.on('invoice.success', stripeResume.onInvoicePaid);
   // Bachs holds USD and NGN only: whatever a payment or refund moved in any
   // other currency, on any path, is swept into USD as soon as it lands
   // (providers/bachs/src/treasury.ts). Payouts advance and schedules run as

@@ -7,6 +7,14 @@ something is missing from here, assume it is not implemented.
 Every shape below was verified against **`docs.tingg.africa`, read 2026-09-20**,
 and the specific page is cited beside each group in the source.
 
+**Re-checked 2026-12-04.** Tingg's pages are served by ReadMe, whose Markdown
+form (`<page>.md`) carries an `updatedAt`. Of the seventeen pages the adapter
+cites, one changed after 2026-09-20: `/reference/combined-checkout-charge`
+(updated 2026-11-24). It now marks `customer_email`, `due_date`,
+`invoice_number`, `request_description`, `is_offline` and
+`payment_option_code` required, and links a new sandbox page,
+`/reference/simulate-payment` (same date). Both are implemented.
+
 **There is no pinnable spec for Tingg.** The documentation links route
 definitions to a Stoplight portal at `dev-portal.tingg.africa`, and that host
 returns **HTTP 403 to automated fetches** — the same situation as
@@ -202,6 +210,12 @@ Outcomes follow the shared convention in
 decides, through the same resolver every other adapter uses. Tingg publishes no
 test numbers, so nothing here claims to be Tingg's.
 
+Tingg's own `POST /v3/checkout-api/simulation/request` overrides that: it pays
+a charged request immediately, whatever the number would have decided, and
+withdraws the outcome that was queued. The IPN then waits for an acknowledgement
+like any other. Calling it on a request that was never charged, or that has
+already settled, is refused with code `500`.
+
 Two conventions **are** paybox's own and are labelled as such:
 
 - A payout **account number ending `0000`** is rejected by the rail; anything
@@ -216,7 +230,8 @@ Two conventions **are** paybox's own and are labelled as such:
 | `POST /v1/oauth/token/request` | **Compatible** | One-hour token, expires on virtual time. |
 | `POST /v3/checkout-api/checkout-request/express-request` | **Partially compatible** | `charge_beneficiaries` and `prefill_msisdn` are accepted and echoed, not acted on. |
 | `POST /v3/checkout-api/checkout/request` | **Compatible** | Logs the request; no charge. |
-| `POST /v3/checkout-api/checkout-charge` | **Compatible** | Logs and charges in one call. Answers `status_code: 1`. |
+| `POST /v3/checkout-api/checkout-charge` | **Compatible** | Logs and charges in one call. Answers `status_code: 1`. Requires the six fields its page marks required. |
+| `POST /v3/checkout-api/simulation/request` | **Compatible** | **Tingg's own** sandbox step. Pays a charged request at once; answers `{"status": 1, "data": "Payment pending acknowledgement"}`. |
 | `POST /v3/checkout-api/charge/request` | **Compatible** | Charge against an existing checkout. |
 | `GET /v3/checkout-api/query/{service_code}/{merchant_transaction_id}` | **Partially compatible** | Response body is paybox's — see below. |
 | `POST /v3/checkout-api/acknowledgement/request` | **Compatible** | `Full` and `Partial`. |

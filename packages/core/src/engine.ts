@@ -1048,13 +1048,41 @@ export class PaymentEngine {
     });
   }
 
-  async reverseTransfer(transferId: string, amount?: number): Promise<Transfer> {
+  /**
+   * Send some or all of a transfer back to its source.
+   *
+   * Between balances, the destination gives it back. `returnedByRail` is the
+   * opt-in other case: a payout to a bank or wallet that the rail returned
+   * **in part** after it was paid (Quid's `payout.partially_returned`). The
+   * part comes back to the source and the transfer stays `successful`. A
+   * full return is not this: it is `transitionTransfer(id, 'reversed')`,
+   * which releases what is left, the fee included, and this refuses an
+   * amount that would reach it.
+   */
+  async reverseTransfer(
+    transferId: string,
+    amount?: number,
+    options: { returnedByRail?: boolean } = {},
+  ): Promise<Transfer> {
     const { result, events } = await this.#storage.transaction(async (tx) => {
       const transfer = await tx.transfers.byId(transferId);
       if (!transfer) {
         throw new PayboxError('not_found', `No transfer with id ${transferId}.`);
       }
-      if (!transfer.destinationSubaccountId) {
+      const byRail = options.returnedByRail === true && !transfer.destinationSubaccountId;
+      if (byRail && transfer.status !== 'successful') {
+        throw new PayboxError(
+          'invalid_state_transition',
+          `Only a paid transfer can be returned in part; this one is ${transfer.status}.`,
+        );
+      }
+      if (byRail && (amount === undefined || amount >= transfer.amount - transfer.amountReversed)) {
+        throw new PayboxError(
+          'validation_failed',
+          'A part return must leave something outstanding. A full return is a transition to reversed.',
+        );
+      }
+      if (!transfer.destinationSubaccountId && !byRail) {
         throw new PayboxError(
           'validation_failed',
           'Only a transfer between balances can be reversed. Money sent to a bank cannot ' +
@@ -1082,7 +1110,7 @@ export class PaymentEngine {
       }
 
       // Money cannot be pulled out of an account that has already spent it.
-      if (this.#enforceBalance) {
+      if (this.#enforceBalance && transfer.destinationSubaccountId) {
         const available = await tx.ledger.net(
           transfer.provider,
           transfer.currency,
@@ -1109,15 +1137,27 @@ export class PaymentEngine {
           : {}),
       });
 
-      await this.transferBetweenBalances(tx, {
-        provider: updated.provider,
-        currency: updated.currency,
-        amount: requested,
-        from: updated.destinationSubaccountId,
-        to: updated.sourceSubaccountId,
-        reason: 'transfer_reversal',
-        resourceId: updated.id,
-      });
+      if (byRail) {
+        // The rail hands it back; there is no other pot to take it from.
+        await this.#ledgerIn(tx, 'credit', {
+          provider: updated.provider,
+          currency: updated.currency,
+          amount: requested,
+          reason: 'transfer_partial_return',
+          resourceId: updated.id,
+          subaccountId: updated.sourceSubaccountId,
+        });
+      } else {
+        await this.transferBetweenBalances(tx, {
+          provider: updated.provider,
+          currency: updated.currency,
+          amount: requested,
+          from: updated.destinationSubaccountId,
+          to: updated.sourceSubaccountId,
+          reason: 'transfer_reversal',
+          resourceId: updated.id,
+        });
+      }
 
       const event = await this.#appendEvent(tx, {
         type: 'transfer.reversed',
@@ -2349,7 +2389,10 @@ export class PaymentEngine {
       assertSubscriptionTransition(subscription.status, to);
 
       const now = this.#clock.nowISO();
-      const stops = to === 'completed' || to === 'cancelled' || to === 'non_renewing';
+      // `paused` stops renewals too: nothing is due until it is resumed, and
+      // resuming sets a new due date.
+      const stops =
+        to === 'completed' || to === 'cancelled' || to === 'non_renewing' || to === 'paused';
       const updated = await tx.subscriptions.update(subscriptionId, {
         status: to,
         providerStatus: to,

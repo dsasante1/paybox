@@ -39,9 +39,9 @@ providers:                # omit a provider to leave it enabled
   stripe:      { enabled: true }
   flutterwave: { enabled: true }   # covers both /flutterwave and /flutterwave/v4
   kora:        { enabled: true }
-  quiddpay:    { enabled: true }
+  quiddpay:    { enabled: true, cashDeposits: false }   # Quid has cash deposit off
   tingg:       { enabled: true }
-  wewire:      { enabled: true }
+  wewire:      { enabled: true, autoApproveSubCustomers: false }   # sub-customers start DRAFT
   wise:        { enabled: true }
   bachs:       { enabled: true }
 
@@ -79,6 +79,8 @@ logLevel: info            # debug | info | warn | error
 | `http.virtualDate` | `PAYBOX_VIRTUAL_DATE` | `false` | Stamp the HTTP `Date` header with virtual time instead of the wall clock. `x-paybox-now` always carries virtual time either way ([time.md](time.md#your-apps-clock)). |
 | `webhooks.timeoutMs` | `PAYBOX_WEBHOOK_TIMEOUT_MS` | `10000` | Real milliseconds. A slow endpoint is recorded as a timed-out attempt. |
 | `providers.<id>.enabled` | — | `true` | File only. `false` unregisters that adapter's routes entirely. `flutterwave` covers v3 and v4 together. |
+| `providers.quiddpay.cashDeposits` | — | `false` | File only. Switches Quid's branch cash deposit on. Quid has it off ("Cash deposit is not available"), so by default a cash slip or a cash attempt answers `409 RAIL_UNAVAILABLE` and cash is dropped from a session's rails. See [quiddpay.md](quiddpay.md). |
+| `providers.wewire.autoApproveSubCustomers` | — | `false` | File only. A new WeWire sub-customer starts `DRAFT`, as at WeWire, and must pass KYC (and, for an individual, Enhanced Due Diligence) before it can be issued a virtual account or pay out. `true` approves both at creation, paybox's behaviour up to 0.6.0. See [wewire.md](wewire.md#sub-customer-kyc). |
 | `security.allowAnyKey` | `PAYBOX_ALLOW_ANY_KEY` | `false` | Relaxes the *test-key format* check so a key-rotation flow can be exercised. `sk_live_*`, `FLWSECK-*`, JWT-shaped Wise tokens and the rest are still refused with 403. |
 | `simulation.autoAdvance` | `PAYBOX_AUTO_ADVANCE` | `true` | `false`: no charge moves unless you move it (CLI, dashboard, `/api`, scenario). |
 | `simulation.autoAdvanceDelayMs` | `PAYBOX_AUTO_ADVANCE_MS` | `3000` | Virtual milliseconds between a charge and its instrument's outcome. Under a frozen clock this is how far you must `time advance`. |

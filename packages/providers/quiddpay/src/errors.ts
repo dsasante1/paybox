@@ -7,9 +7,10 @@ import { PayboxError, type ErrorCode } from '@paybox/shared';
  * Stripe's, not Paystack's or Kora's boolean `status`. The `code` comes from a
  * closed list published as the `MerchantErrorCode` component in Quid's OpenAPI
  * document (`docs.quiddpayments.com/openapi.json`, contract `2026-06`, read
- * 2026-09-15), and the guide calls those code meanings part of the versioned
- * contract: they cannot change without a migration note. So the adapter maps
- * onto that list rather than inventing codes beside it.
+ * 2026-09-15 and again 2026-12-04), and the guide calls those code meanings
+ * part of the versioned contract: they cannot change without a migration
+ * note. So the adapter maps onto that list rather than inventing codes beside
+ * it.
  */
 export const QUIDDPAY_ERROR_CODES = [
   'UNAUTHORIZED',
@@ -23,10 +24,13 @@ export const QUIDDPAY_ERROR_CODES = [
   'BANK_TRANSFER_CAPACITY_UNAVAILABLE',
   'PAYMENT_AMOUNT_MISMATCH',
   'PAYMENT_ATTEMPT_PENDING',
+  'PROVIDER_PAYMENT_OUTCOME_UNKNOWN',
   'PROVIDER_PAYMENT_REJECTED',
   'PROVIDER_RAIL_UNAVAILABLE',
   'PROVIDER_RAIL_UNSUPPORTED',
   'RAIL_NOT_ALLOWED',
+  'RAIL_UNAVAILABLE',
+  'NO_PAYMENT_METHODS',
   'SESSION_NOT_PAYABLE',
   'WEBHOOK_URL_UNSAFE',
   'FEE_QUOTE_INVALID',
@@ -40,6 +44,10 @@ export const QUIDDPAY_ERROR_CODES = [
   'PAYOUT_LIMIT',
   'PAYOUT_DAILY_LIMIT',
   'INSUFFICIENT_FUNDS',
+  // Named by operation descriptions rather than the enum (read 2026-12-04):
+  // `GET /payouts/{id}/confirmation` and `DELETE /payouts/recipients/{id}`.
+  'PAYOUT_CONFIRMATION_UNAVAILABLE',
+  'RECIPIENT_HAS_OPEN_PAYOUTS',
 ] as const;
 
 export type QuiddpayErrorCode = (typeof QUIDDPAY_ERROR_CODES)[number];
@@ -94,10 +102,14 @@ const CODE_STATUS: Record<QuiddpayErrorCode, number> = {
   BANK_TRANSFER_CAPACITY_UNAVAILABLE: 409,
   PAYMENT_AMOUNT_MISMATCH: 400,
   PAYMENT_ATTEMPT_PENDING: 409,
+  PROVIDER_PAYMENT_OUTCOME_UNKNOWN: 409,
   PROVIDER_PAYMENT_REJECTED: 409,
   PROVIDER_RAIL_UNAVAILABLE: 409,
   PROVIDER_RAIL_UNSUPPORTED: 400,
   RAIL_NOT_ALLOWED: 400,
+  // "Cash payments are not available ... returns 409 with RAIL_UNAVAILABLE".
+  RAIL_UNAVAILABLE: 409,
+  NO_PAYMENT_METHODS: 409,
   SESSION_NOT_PAYABLE: 409,
   WEBHOOK_URL_UNSAFE: 400,
   FEE_QUOTE_INVALID: 400,
@@ -111,6 +123,8 @@ const CODE_STATUS: Record<QuiddpayErrorCode, number> = {
   PAYOUT_LIMIT: 409,
   PAYOUT_DAILY_LIMIT: 409,
   INSUFFICIENT_FUNDS: 409,
+  PAYOUT_CONFIRMATION_UNAVAILABLE: 409,
+  RECIPIENT_HAS_OPEN_PAYOUTS: 409,
 };
 
 export interface QuiddpayErrorResponse {

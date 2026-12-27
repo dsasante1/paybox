@@ -59,3 +59,20 @@ export const emailLock = (email: string, pot: string | null = null) =>
  *   charge -> dispute -> treasury
  */
 export const disputeLock = (disputeId: string) => `dispute:${disputeId}`;
+
+/**
+ * One app record. Publishing holds it across its webhook probe (seconds of
+ * wall-clock time at most), so a delete, suspend or make-private that lands
+ * meanwhile waits rather than being overwritten by the publish's stale copy.
+ * Taken first: a code exchange then takes `app-code`, and a delete or
+ * suspend ends connections under `app-connection`.
+ */
+export const appLock = (clientId: string) => `app:${clientId}`;
+/** One OAuth authorization code: "A code works once", across a double submit too. */
+export const appCodeLock = (codeHash: string) => `app-code:${codeHash}`;
+/**
+ * One app connection: a refresh and an end of the same connection never
+ * interleave. Order: app -> app-code -> app-connection, never the reverse;
+ * nothing holding it takes another key.
+ */
+export const appConnectionLock = (connectionId: string) => `app-connection:${connectionId}`;

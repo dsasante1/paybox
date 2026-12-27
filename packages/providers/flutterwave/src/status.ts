@@ -154,6 +154,12 @@ export function toFlutterwaveSubscriptionStatus(status: SubscriptionStatus): str
     case 'cancelled':
     case 'completed':
       return 'cancelled';
+    // Flutterwave has no pause. Its reversible stop is "deactivate", which
+    // reports `cancelled` and is undone by "activate". Its adapter never
+    // produces a paused subscription; this keeps the map honest if generic
+    // tooling ever does.
+    case 'paused':
+      return 'cancelled';
     default:
       return 'active';
   }

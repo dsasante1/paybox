@@ -192,6 +192,8 @@ export function toStripeSubscriptionStatus(status: SubscriptionStatus): string {
       return 'trialing';
     case 'attention':
       return 'past_due';
+    case 'paused':
+      return 'paused';
     case 'non_renewing':
       return 'active';
     case 'completed':

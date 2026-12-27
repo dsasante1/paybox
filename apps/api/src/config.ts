@@ -36,7 +36,18 @@ export interface PayboxConfig {
      */
     virtualDate: boolean;
   };
-  providers: Record<string, { enabled: boolean }>;
+  /**
+   * Per-provider switches. `cashDeposits` is Quid's: branch cash deposit,
+   * off by default because Quid has it off (docs/quiddpay.md).
+   * `autoApproveSubCustomers` is WeWire's: a new sub-customer starts `DRAFT`
+   * and must pass KYC (and, for an individual, EDD) before it can be issued
+   * an account or pay out, as at WeWire. `true` approves both at creation
+   * (docs/wewire.md).
+   */
+  providers: Record<
+    string,
+    { enabled: boolean; cashDeposits?: boolean; autoApproveSubCustomers?: boolean }
+  >;
   security: {
     /** Accept keys that are not sk_test_*. Never accepts sk_live_*. */
     allowAnyKey: boolean;

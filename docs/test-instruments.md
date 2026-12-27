@@ -166,9 +166,16 @@ Flutterwave documents.
 
 ## Kora
 
-The generic convention: `…0000` succeeds, `…0001` declines, `…0002` has
-insufficient funds, and so on. Kora publishes no test-card table in the
-sources the adapter was verified against, so none was invented.
+Kora's own test cards and mobile-money numbers ("Testing your Integration",
+updated 2026-12-11) follow Kora's paths, each step-up included: no
+authentication, PIN, PIN then OTP, 3-D Secure, AVS, card enrolment, and
+insufficient funds. They need Kora's answers (PIN `1234`, OTP `123456`, the
+3-D Secure page's OTP `1234`). The table is in
+[kora.md](kora.md#step-ups). Every other instrument follows the generic
+convention: `…0000` succeeds, `…0001` declines, `…0002` has insufficient
+funds, and so on. One trigger is paybox's own: a mobile-money number ending
+`0004` goes to a telco page after its OTP (`REDIRECT`), because Kora names no
+number that does.
 
 Kora's own sandbox endpoints are implemented as published:
 `POST /charges/mobile-money/sandbox/authorize-stk` answers the STK prompt and
@@ -204,8 +211,9 @@ The **PIN is not** what decides the outcome. `POST …/authorize` takes a
 4-to-8-character code that proves the payer is present; the wallet decides
 whether the money moves. That split is the same one an OTP has on a card.
 
-Bank transfers and cash deposits have no instrument at all — nobody is holding
-a number — so they are settled through Quid's own published test endpoint:
+Bank transfers and cash deposits (when cash is switched on; it is off by
+default, as at Quid) have no instrument at all — nobody is holding a number —
+so they are settled through Quid's own published test endpoint:
 
 ```bash
 curl -X POST "$QUIDDPAY_BASE_URL/api/v1/test/payment-attempts/$ATTEMPT/simulate" \
@@ -226,6 +234,13 @@ and take priority over the generic convention — `0240000001` succeeds,
 `0240000002` fails, and the rest follow WeWire's sandbox page. The
 `accountCode` must match the number's network. Payouts settle on a
 `transfer.settle` job whose outcome is decided at request time.
+
+Sub-customer onboarding has its own triggers, from WeWire's sandbox page: a
+business whose postcode is only an outward code (`SW1Y`) or whose US tax ID is
+not a nine-digit EIN comes back `RESUBMISSION`; anything complete is
+`APPROVED`. A virtual account for a sub-customer in Algeria, Burundi, China,
+Japan, Tunisia, South Korea, or New York (USD, or EUR/GBP issued `OTHER`) is
+`DENIED`. See [wewire.md](wewire.md#sub-customer-kyc).
 
 ## Wise
 

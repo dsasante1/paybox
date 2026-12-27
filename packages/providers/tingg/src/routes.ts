@@ -30,6 +30,7 @@ import {
   acknowledgementSchema,
   chargeRequestSchema,
   checkoutChargeSchema,
+  simulationRequestSchema,
   checkoutRequestSchema,
   expressRequestSchema,
   hostedPaySchema,
@@ -395,7 +396,7 @@ export const tinggPlugin: FastifyPluginAsync<TinggPluginOptions> = async (fastif
     const { checkout, payment } = await createCheckout(body, 'created');
 
     const charged = await postCharge(checkout, payment, {
-      paymentOptionCode: body.payment_option_code ?? 'SAFKE',
+      paymentOptionCode: body.payment_option_code,
       chargeMsisdn: checkout.msisdn,
       chargeAmount: body.request_amount,
     });
@@ -408,6 +409,47 @@ export const tinggPlugin: FastifyPluginAsync<TinggPluginOptions> = async (fastif
         charge_results: serializeChargeResults(charged.checkout, charged.charge),
       }),
     );
+  });
+
+  /**
+   * `simulation/request` -- Tingg's sandbox endpoint that pays a request
+   * "after performing a charge request, updating the request status to
+   * Pending acknowledgement" (docs.tingg.africa/reference/simulate-payment,
+   * updated 2026-11-24, read 2026-12-04).
+   *
+   * Like Wise's and Quid's simulation routes, it is the provider's own, so an
+   * existing Tingg sandbox script drives paybox unchanged. The payment settles
+   * at once: the IPN goes to the callback URL and then waits, as every Tingg
+   * payment does, for the merchant's acknowledgement. The outcome the payer's
+   * number would otherwise have decided is withdrawn, since this call decides
+   * it instead.
+   */
+  fastify.post(`${CHECKOUT}/simulation/request`, async (request, reply) => {
+    await authenticate(request);
+    const body = simulationRequestSchema.parse(request.body);
+    const checkout = await loadCheckout(body.merchant_transaction_id);
+    if (checkout.serviceCode !== body.service_code) {
+      throw fail(
+        'not_found',
+        TINGG_ERROR_CODES.NO_REQUEST_FOUND,
+        `No request found for service_code "${body.service_code}".`,
+      );
+    }
+    const payment = await loadPayment(checkout);
+    if (checkout.charges.length === 0 || payment.status !== 'pending') {
+      throw fail(
+        'invalid_state_transition',
+        TINGG_ERROR_CODES.GENERIC_FAILURE,
+        `Checkout ${checkout.checkoutRequestId} has no charge awaiting payment (it is ${payment.status}).`,
+      );
+    }
+
+    await storage.jobs.cancelGroup(`payment:${payment.id}`);
+    await simulator.succeed(payment.id);
+
+    // Tingg's sample: `{ "status": 1, "data": "Payment pending acknowledgement" }`,
+    // a shape of its own rather than the usual envelope.
+    return reply.send({ status: 1, data: 'Payment pending acknowledgement' });
   });
 
   fastify.post(`${CHECKOUT}/charge/request`, async (request, reply) => {
@@ -678,10 +720,6 @@ export const tinggPlugin: FastifyPluginAsync<TinggPluginOptions> = async (fastif
     },
   );
 
-  // `simulator` is wired for parity with the other adapters and for the
-  // control API to reach; the charge path schedules through the same
-  // `payment.simulate` job it handles.
-  void simulator;
 };
 
 /** Fastify lowercases header names; Tingg's docs write `apiKey`. */

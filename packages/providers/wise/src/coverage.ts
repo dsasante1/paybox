@@ -85,6 +85,29 @@ export const WISE_COVERAGE: CoverageManifest = {
     /* simulation — Wise's own sandbox endpoints, not paybox inventions */
     { method: 'GET', path: '/v1/simulation/transfers/:transferId/:status', status: 'compatible' },
     { method: 'POST', path: '/v1/simulation/balance/topup', status: 'compatible' },
+    {
+      method: 'POST',
+      path: '/:apiVersion/simulation/transfers/:transferId/delivery-update',
+      status: 'compatible',
+      note: 'New in 2026Q4; served under the dated version base only, as Wise does.',
+    },
+
+    /* 2026Q4, all under the dated version base (q4.ts) */
+    { method: 'GET', path: '/:apiVersion/balances/account-details/:id', status: 'partial', note: 'Synthetic GB, US and BE details for each profile.' },
+    { method: 'GET', path: '/:apiVersion/business-registry/lookup', status: 'partial', note: "Answers from Wise's two example businesses; GB only, as Wise." },
+    { method: 'POST', path: '/:apiVersion/cases/files', status: 'compatible' },
+    { method: 'GET', path: '/:apiVersion/cases/files', status: 'compatible' },
+    { method: 'POST', path: '/:apiVersion/gpi-tracking', status: 'partial', note: "Tracking derived from the transfer's status; the mapping is paybox's." },
+    { method: 'POST', path: '/:apiVersion/settlement/allocations', status: 'compatible', note: 'HMAC-signed; matched against simulated funds.' },
+    { method: 'GET', path: '/:apiVersion/settlement/allocations/:allocationId', status: 'compatible' },
+    { method: 'GET', path: '/:apiVersion/settlement/allocations/:allocationId/payment-intents/:paymentIntentId', status: 'compatible' },
+    { method: 'POST', path: '/:apiVersion/simulation/settlement/funds', status: 'compatible' },
+    { method: 'GET', path: '/:apiVersion/saml2/metadata', status: 'partial', note: "paybox's entity id; no signing certificate." },
+    { method: 'GET', path: '/:apiVersion/saml2/authenticate/:registrationId', status: 'partial', note: 'Needs a registration made with the emulator-only route.' },
+    { method: 'POST', path: '/:apiVersion/login/saml2/sso', status: 'partial', note: 'Reads the status only; does not verify the signature.' },
+    { method: 'GET', path: '/paybox/account-details', status: 'emulator-only', note: 'Lists account-detail ids, which Wise hands out at onboarding.' },
+    { method: 'POST', path: '/paybox/saml/registrations', status: 'emulator-only', note: 'Names an identity provider.' },
+    { method: 'GET', path: '/paybox/saml/signed-in', status: 'emulator-only' },
 
     /* webhooks */
     { method: 'POST', path: '/v2/profiles/:profileId/subscriptions', status: 'compatible' },
