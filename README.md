@@ -27,7 +27,7 @@ reaches a payment network, and it refuses live API keys.
 | Provider | Base path | Endpoints | Coverage |
 |---|---|---|---|
 | Paystack | `/paystack` | 64 | **Partial** — [what works](docs/paystack.md) |
-| Stripe | `/stripe` | 92 | **Partial** — [what works](docs/stripe.md) |
+| Stripe | `/stripe` | 94 | **Partial** — [what works](docs/stripe.md) |
 | Flutterwave v3 | `/flutterwave` | 26 | **Partial** — [what works](docs/flutterwave.md) |
 | Flutterwave v4 | `/flutterwave/v4` | 11 | **Partial** — [what works](docs/flutterwave.md) |
 | Kora | `/kora` | 29 | **Partial** — [what works](docs/kora.md) |

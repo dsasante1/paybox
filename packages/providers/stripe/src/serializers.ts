@@ -1,3 +1,4 @@
+import type { PauseRecord } from './pause.js';
 import type {
   Authorization,
   Customer,
@@ -459,7 +460,12 @@ export function serializeCheckoutSession(
     metadata: meta,
     mode: str('mode') ?? 'payment',
     payment_intent: stripeId('pi', payment.id),
+    // Only card is offered, whatever the filter below allows.
     payment_method_types: ['card'],
+    // 2026-09-30.endive: echoed as given, null when the session set none.
+    allowed_payment_method_types: Array.isArray(meta.allowed_payment_method_types)
+      ? meta.allowed_payment_method_types
+      : null,
     // `unpaid` until it settles, then `paid`. Stripe's third value,
     // no_payment_required, is for zero-amount sessions, which paybox refuses
     // because canonical amounts must be positive.
@@ -470,7 +476,9 @@ export function serializeCheckoutSession(
     subscription: null,
     success_url: str('success_url'),
     total_details: { amount_discount: 0, amount_shipping: 0, amount_tax: 0 },
-    ui_mode: 'hosted',
+    // `hosted_page` in both dahlia and endive's enum; paybox sent `hosted`,
+    // which neither version has, until 2026-12-04.
+    ui_mode: 'hosted_page',
     url:
       settled || expired
         ? null
@@ -637,6 +645,8 @@ export interface SerializeSubscriptionOptions {
   /** Plans for those items, keyed by canonical plan id. */
   plans?: Map<string, Plan>;
   products?: Map<string, Product>;
+  /** When and why it was paused, while it is (pause.ts). */
+  pause?: PauseRecord | null;
 }
 
 /** One price on a subscription. */
@@ -726,6 +736,19 @@ export function serializeSubscription(
     pause_collection: null,
     start_date: unix(subscription.startDate),
     status: toStripeSubscriptionStatus(subscription.status),
+    // 2026-09-30.endive. Present while paused: `{ paused: { type,
+    // transitioned_at, subscription: { type } } }`.
+    ...(subscription.status === 'paused'
+      ? {
+          status_details: {
+            paused: {
+              type: 'subscription',
+              transitioned_at: unix(options.pause?.at ?? subscription.updatedAt),
+              subscription: { type: options.pause?.reason ?? 'pause_requested' },
+            },
+          },
+        }
+      : {}),
     trial_end: subscription.trialEnd ? unix(subscription.trialEnd) : null,
     trial_start: subscription.trialStart ? unix(subscription.trialStart) : null,
   };

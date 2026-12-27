@@ -104,6 +104,18 @@ export const STRIPE_COVERAGE: CoverageManifest = {
     { method: 'DELETE', path: '/v1/subscriptions/:id', status: 'compatible' },
     { method: 'GET', path: '/v1/subscriptions/:id', status: 'partial' },
     { method: 'POST', path: '/v1/subscriptions/:id', status: 'partial' },
+    {
+      method: 'POST',
+      path: '/v1/subscriptions/:id/pause',
+      status: 'partial',
+      note: '2026-09-30.endive. bill_for and invoicing_behavior have no effect.',
+    },
+    {
+      method: 'POST',
+      path: '/v1/subscriptions/:id/resume',
+      status: 'partial',
+      note: 'No proration for the paused time.',
+    },
     { method: 'GET', path: '/v1/transfers', status: 'compatible' },
     { method: 'POST', path: '/v1/transfers', status: 'compatible' },
     { method: 'GET', path: '/v1/transfers/:transfer', status: 'compatible' },

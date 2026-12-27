@@ -37,6 +37,7 @@ import {
   toPaystackStatus,
 } from '@paybox/paystack';
 import {
+  StripeResumeWatcher,
   StripeWebhookFormatter,
   generateStripeKeys,
   stripeAuthorizationMinter,
@@ -489,6 +490,11 @@ export async function buildContext(options: BuildContextOptions): Promise<Paybox
   scheduler.register(BACHS_SUBSCRIPTION_RENEW_JOB, bachsBilling.handleRenewJob);
   scheduler.register(BACHS_SUBSCRIPTION_RETRY_JOB, bachsBilling.handleRetryJob);
   bus.on('payment.successful', bachsBilling.onPaymentSuccessful);
+  // Stripe's `resume_on_payment_success`: a resumed subscription whose first
+  // charge fails goes back to `paused` (providers/stripe/src/pause.ts).
+  const stripeResume = new StripeResumeWatcher({ storage, engine, now: () => clock.nowISO() });
+  bus.on('subscription.attention', stripeResume.onSubscriptionAttention);
+  bus.on('invoice.success', stripeResume.onInvoicePaid);
   // Bachs holds USD and NGN only: whatever a payment or refund moved in any
   // other currency, on any path, is swept into USD as soon as it lands
   // (providers/bachs/src/treasury.ts). Payouts advance and schedules run as
