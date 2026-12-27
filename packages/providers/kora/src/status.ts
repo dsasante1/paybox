@@ -35,7 +35,16 @@ export function toKoraStatus(status: PaymentStatus): string {
 }
 
 /** How a charge is being authorised. Kora's two documented models. */
-export type KoraAuthModel = 'OTP' | 'STK_PROMPT';
+/** Every auth model Kora's card and mobile-money guides name (read 2026-12-26). */
+export type KoraAuthModel =
+  | 'NO_AUTH'
+  | 'PIN'
+  | 'OTP'
+  | '3DS'
+  | 'AVS'
+  | 'CARD_ENROLL'
+  | 'STK_PROMPT'
+  | 'REDIRECT';
 
 /** Canonical method -> Kora's `payment_method`. */
 export function toKoraPaymentMethod(method: PaymentMethod | null): string {

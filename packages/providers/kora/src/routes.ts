@@ -12,6 +12,19 @@ import { maskInstrument, resolveInstrument, type PaymentSimulator } from '@paybo
 import { assertKoraCredentials } from './auth.js';
 import { toKoraError } from './errors.js';
 import { decryptChargeData } from './encryption.js';
+import {
+  ATTEMPTS,
+  KORA_TEST_CARDS,
+  KORA_TEST_NUMBERS,
+  STEP_MESSAGES,
+  WRONG,
+  addressMatches,
+  currentStep,
+  digitsOf,
+  flowStore,
+  type Flow,
+  type Step,
+} from './flows.js';
 import { renderKoraCheckout, renderKoraResult } from './checkout.js';
 import {
   koraRef,
@@ -109,11 +122,85 @@ export const koraPlugin: FastifyPluginAsync<KoraPluginOptions> = async (fastify,
     throw new PayboxError('not_found', `No charge found for "${handle}".`);
   }
 
+  const flows = flowStore(storage, clock);
+
   async function decorate(payment: Payment, extra: Parameters<typeof serializeCharge>[1] = {}) {
+    const flow = await flows.get(payment.id);
     return serializeCharge(payment, {
       customer: payment.customerId ? await storage.customers.byId(payment.customerId) : null,
+      ...(flow?.failureMessage ? { responseMessage: flow.failureMessage } : {}),
       ...extra,
     });
+  }
+
+  /** Where the payer completes a 3-D Secure or telco step: paybox's own pages. */
+  const stepUrl = (step: Step, payment: Payment) =>
+    step === '3DS'
+      ? `${options.baseUrl}${options.basePath}/charge-card/3ds/${koraRef('CA', payment.id)}`
+      : `${options.baseUrl}${options.basePath}/mobile-money/redirect/${koraRef('CA', payment.id)}`;
+
+  /** The response for a charge parked at its current step. */
+  async function atStep(payment: Payment, flow: Flow, extra: { message?: string; attemptsLeft?: number } = {}) {
+    const step = currentStep(flow) as Step;
+    const authorization =
+      step === 'PIN'
+        ? { required_fields: ['pin'] }
+        : step === '3DS' || step === 'REDIRECT'
+          ? { redirect_url: stepUrl(step, payment) }
+          : undefined;
+    return decorate(payment, {
+      authModel: step,
+      message: extra.message ?? STEP_MESSAGES[step],
+      ...(authorization ? { authorization } : {}),
+      ...(extra.attemptsLeft !== undefined ? { attemptsLeft: extra.attemptsLeft } : {}),
+    });
+  }
+
+  /** Settle a flow's charge with the outcome its instrument decides. */
+  async function finish(payment: Payment, flow: Flow): Promise<Payment> {
+    const outcome = flow.outcome === 'insufficient_funds' ? 'insufficient_funds' : flow.outcome === 'declined' ? 'declined' : 'success';
+    // Kora's own wording for its insufficient-funds test card ("Failed
+    // Transaction Messages", card guide).
+    if (outcome === 'insufficient_funds') {
+      await flows.put(payment.id, { ...flow, failureMessage: 'Card could not be charged due to insufficient funds' });
+    }
+    return simulator.apply(payment.id, outcome);
+  }
+
+  /**
+   * Answer the current step. A right answer moves on (or settles the charge
+   * on the last step); a wrong one costs a try, and the last try fails it
+   * with Kora's own message.
+   */
+  async function answer(payment: Payment, flow: Flow, correct: boolean) {
+    const step = currentStep(flow) as Step;
+    if (!correct) {
+      const left = flow.attemptsLeft - 1;
+      const wrong = WRONG[step];
+      if (left <= 0) {
+        const failed = await simulator.apply(payment.id, 'authentication_failed');
+        await flows.put(payment.id, { ...flow, attemptsLeft: 0, failureMessage: wrong?.exhausted ?? 'Transaction failed' });
+        return { message: 'Charge failed', data: await decorate(failed, { authModel: step }) };
+      }
+      await flows.put(payment.id, { ...flow, attemptsLeft: left });
+      return {
+        message: 'Authorization required',
+        data: await atStep(payment, { ...flow, attemptsLeft: left }, {
+          message: wrong?.retry ?? 'Authorization failed',
+          attemptsLeft: left,
+        }),
+      };
+    }
+    const next: Flow = { ...flow, index: flow.index + 1, attemptsLeft: ATTEMPTS };
+    await flows.put(payment.id, next);
+    if (currentStep(next) === null) {
+      const settled = await finish(payment, next);
+      return {
+        message: settled.status === 'successful' ? 'Charge completed' : 'Charge failed',
+        data: await decorate(settled),
+      };
+    }
+    return { message: 'Charge in progress', data: await atStep(payment, next) };
   }
 
   async function upsertCustomer(input: { email: string; name?: string | undefined }) {
@@ -255,8 +342,48 @@ export const koraPlugin: FastifyPluginAsync<KoraPluginOptions> = async (fastify,
       status: 'pending',
     });
 
-    // Kora's card flow always steps up through an OTP, which is what makes it
-    // a two-call flow rather than a single charge.
+    // Kora's published test cards follow their own path (flows.ts): no
+    // authentication, PIN, OTP, 3-D Secure, AVS or card enrolment. Any other
+    // card keeps paybox's earlier flow, below: an OTP, then the outcome its
+    // last four digits give.
+    const testCard = KORA_TEST_CARDS[digitsOf(body.card.number)];
+    if (testCard) {
+      let flow: Flow = {
+        steps: testCard.steps,
+        index: 0,
+        attemptsLeft: ATTEMPTS,
+        outcome: testCard.outcome,
+        ...(testCard.pin ? { pin: testCard.pin } : {}),
+        ...(testCard.otp ? { otp: testCard.otp } : {}),
+        ...(testCard.threeDsOtp ? { threeDsOtp: testCard.threeDsOtp } : {}),
+      };
+      // "you may choose to pass your user's PIN or not": a PIN sent with the
+      // charge answers the PIN step there and then.
+      if (currentStep(flow) === 'PIN' && body.card.pin !== undefined) {
+        if (body.card.pin === flow.pin) flow = { ...flow, index: 1 };
+        else flow = { ...flow, attemptsLeft: ATTEMPTS - 1 };
+      }
+      await flows.put(payment.id, flow);
+      if (currentStep(flow) === null) {
+        const settled = await finish(payment, flow);
+        return reply.send(
+          ok(
+            settled.status === 'successful' ? 'Card charged successfully' : 'Card charge failed',
+            await decorate(settled, { authModel: 'NO_AUTH' }),
+          ),
+        );
+      }
+      const parkedTest = await engine.transitionPayment(payment.id, 'requires_action');
+      const wrongPin = flow.attemptsLeft < ATTEMPTS;
+      return reply.send(
+        ok(
+          'Charge in progress',
+          await atStep(parkedTest, flow, wrongPin ? { message: 'Incorrect card PIN', attemptsLeft: flow.attemptsLeft } : {}),
+        ),
+      );
+    }
+
+    // paybox's own flow for any other card: always one OTP.
     const parked = await engine.transitionPayment(payment.id, 'requires_action');
     return reply.send(
       ok(
@@ -287,6 +414,28 @@ export const koraPlugin: FastifyPluginAsync<KoraPluginOptions> = async (fastify,
         'invalid_state_transition',
         `This charge is not awaiting authorization; it is ${payment.status}.`,
       );
+    }
+
+    const flow = await flows.get(payment.id);
+    if (flow) {
+      const step = currentStep(flow);
+      // 3-D Secure is answered on the secure page, not through the API.
+      if (step === '3DS' || step === null) {
+        throw new PayboxError('invalid_request', 'Authorization is not required for this transaction');
+      }
+      const given = body.authorization ?? {};
+      const correct =
+        step === 'PIN'
+          ? (given.pin ?? body.pin) === flow.pin
+          : step === 'OTP'
+            ? (given.otp ?? body.token) === flow.otp
+            : step === 'AVS'
+              ? addressMatches(given.avs)
+              : step === 'CARD_ENROLL'
+                ? typeof given.phone === 'string' && given.phone.trim().length > 0
+                : false;
+      const result = await answer(payment, flow, correct);
+      return reply.send(ok(result.message, result.data));
     }
 
     // The outcome is decided by the instrument, not the OTP: the OTP proves
@@ -386,6 +535,27 @@ export const koraPlugin: FastifyPluginAsync<KoraPluginOptions> = async (fastify,
     });
 
     const parked = await engine.transitionPayment(payment.id, 'requires_action');
+
+    // Kora's published numbers (flows.ts): where its table gives no OTP the
+    // charge goes straight to the STK prompt, otherwise to an OTP first.
+    // Any other number takes an OTP first. After the OTP, a number ending
+    // 0004 goes to a telco page (REDIRECT) -- paybox's own trigger, because
+    // Kora names none -- and every other number to the STK prompt.
+    const digits = digitsOf(body.mobile_money.number);
+    const published = KORA_TEST_NUMBERS[digits];
+    const afterOtp: Step = !published && digits.endsWith('0004') ? 'REDIRECT' : 'STK_PROMPT';
+    const steps: Step[] = published && published.otp === null ? ['STK_PROMPT'] : ['OTP', afterOtp];
+    const flow: Flow = {
+      steps,
+      index: 0,
+      attemptsLeft: ATTEMPTS,
+      outcome: published ? published.outcome : 'success',
+      ...(published?.otp ? { otp: published.otp } : {}),
+    };
+    await flows.put(payment.id, flow);
+    if (steps[0] === 'STK_PROMPT') {
+      return reply.send(ok('Authorization required', await atStep(parked, flow)));
+    }
     return reply.send(
       ok(
         'Authorization required',
@@ -408,16 +578,48 @@ export const koraPlugin: FastifyPluginAsync<KoraPluginOptions> = async (fastify,
       );
     }
 
-    // The OTP is accepted, and the charge moves to the STK prompt on the
-    // customer's handset -- a second step-up, which is why Kora's mobile-money
-    // flow is three calls rather than two.
+    const flow = await flows.get(payment.id);
+    if (flow && currentStep(flow) !== 'OTP') {
+      throw new PayboxError('invalid_request', 'Authorization is not required for this transaction');
+    }
+    // A published number needs its published OTP; "The OTP you provided is
+    // invalid" keeps the charge at OTP with `attempts_left`. Any other number
+    // accepts any OTP. Then the next step: the STK prompt or the telco page.
+    if (flow) {
+      const otp = body.token ?? body.authorization?.otp;
+      const correct = flow.otp === undefined ? Boolean(otp) : otp === flow.otp;
+      if (!correct) {
+        const left = flow.attemptsLeft - 1;
+        if (left <= 0) {
+          const failed = await simulator.apply(payment.id, 'authentication_failed');
+          await flows.put(payment.id, { ...flow, attemptsLeft: 0, failureMessage: 'Otp attempts exceeded' });
+          return reply.send(ok('Charge failed', await decorate(failed, { authModel: 'OTP' })));
+        }
+        await flows.put(payment.id, { ...flow, attemptsLeft: left });
+        return reply.send(
+          ok(
+            'Authorization required',
+            await decorate(payment, {
+              authModel: 'OTP',
+              message: 'The OTP you provided is invalid',
+              attemptsLeft: left,
+            }),
+          ),
+        );
+      }
+      const next: Flow = { ...flow, index: flow.index + 1, attemptsLeft: ATTEMPTS };
+      await flows.put(payment.id, next);
+      return reply.send(ok('Authorization required', await atStep(payment, next)));
+    }
+
+    // A charge made before step-ups were recorded: the OTP leads to the STK
+    // prompt, as it always did.
     return reply.send(
       ok(
         'Authorization required',
         await decorate(payment, {
           authModel: 'STK_PROMPT',
-          message:
-            'You will receive a prompt on your mobile number. Kindly enter your wallet PIN to authorize the payment',
+          message: STEP_MESSAGES.STK_PROMPT,
         }),
       ),
     );
@@ -434,16 +636,22 @@ export const koraPlugin: FastifyPluginAsync<KoraPluginOptions> = async (fastify,
     authenticate(request);
     const body = authorizeChargeSchema.parse(request.body ?? {});
     const payment = await loadPayment(body.reference ?? body.transaction_reference ?? '');
+    const flow = await flows.get(payment.id);
+    if (flow && currentStep(flow) !== 'STK_PROMPT') {
+      throw new PayboxError('invalid_request', 'Authorization is not required for this transaction');
+    }
 
     const phone = payment.paymentMethodDetails.phone_number;
+    const published = KORA_TEST_NUMBERS[digitsOf(typeof phone === 'string' ? phone : '')];
     const { outcome } = resolveInstrument(
       typeof phone === 'string' ? phone : null,
       payment.paymentMethod,
     );
     const settled = await simulator.apply(
       payment.id,
-      outcome === 'authentication_required' ? 'success' : outcome,
+      published ? published.outcome : outcome === 'authentication_required' ? 'success' : outcome,
     );
+    if (flow) await flows.put(payment.id, { ...flow, index: flow.index + 1 });
 
     return reply.send(
       ok(
@@ -1021,6 +1229,96 @@ export const koraPlugin: FastifyPluginAsync<KoraPluginOptions> = async (fastify,
   );
 
   /* --------------------------- the hosted page --------------------------- */
+
+  /**
+   * Emulator-only: the pages a payer is sent to for a 3-D Secure card or a
+   * telco-hosted mobile-money step. Kora's own are at checkout.korapay.com
+   * and on the telco's site. The 3-D Secure page takes Kora's published OTP
+   * (1234); the telco page approves or declines. Both then send the payer to
+   * the charge's `redirect_url`, as Kora does, or show the outcome.
+   */
+  const stepPage = (title: string, body: string) =>
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${title}</title><style>body{font:16px system-ui,sans-serif;max-width:28rem;margin:2rem auto;padding:0 1rem}input{display:block;width:100%;padding:.4rem;margin:.5rem 0}button{margin:.5rem .5rem 0 0;padding:.5rem 1rem}.paybox{font-size:.8rem;color:#666}</style></head><body><h1>${title}</h1>${body}<p class="paybox">paybox's test page. No card or wallet is charged.</p></body></html>`;
+
+  async function stepCharge(ref: string, step: Step) {
+    const payment = await loadPayment(ref);
+    const flow = await flows.get(payment.id);
+    if (!flow || currentStep(flow) !== step || payment.status !== 'requires_action') return null;
+    return { payment, flow };
+  }
+
+  async function leave(reply: import('fastify').FastifyReply, payment: Payment) {
+    const settled = (await storage.payments.byId(payment.id)) ?? payment;
+    if (settled.callbackUrl) {
+      const target = new URL(settled.callbackUrl);
+      target.searchParams.set('reference', settled.reference);
+      return reply.redirect(target.toString(), 302);
+    }
+    return reply
+      .type('text/html')
+      .send(stepPage(settled.status === 'successful' ? 'Payment complete' : 'Payment failed', ''));
+  }
+
+  fastify.get<{ Params: { ref: string } }>('/charge-card/3ds/:ref', async (request, reply) => {
+    const found = await stepCharge(request.params.ref, '3DS');
+    if (!found) return reply.status(410).type('text/html').send(stepPage('This step is no longer open.', ''));
+    return reply
+      .type('text/html')
+      .send(
+        stepPage(
+          'Verify your card',
+          `<form method="post"><label>OTP<input name="otp" autocomplete="one-time-code"></label><button>Submit</button></form>`,
+        ),
+      );
+  });
+
+  fastify.post<{ Params: { ref: string }; Body: { otp?: string } }>(
+    '/charge-card/3ds/:ref',
+    async (request, reply) => {
+      const found = await stepCharge(request.params.ref, '3DS');
+      if (!found) return reply.status(410).type('text/html').send(stepPage('This step is no longer open.', ''));
+      const result = await answer(found.payment, found.flow, (request.body?.otp ?? '') === found.flow.threeDsOtp);
+      const settled = (await storage.payments.byId(found.payment.id)) ?? found.payment;
+      if (settled.status === 'requires_action') {
+        return reply
+          .type('text/html')
+          .send(
+            stepPage(
+              'Verify your card',
+              `<p>${String((result.data as { message?: string }).message ?? 'Try again.')}</p><form method="post"><label>OTP<input name="otp"></label><button>Submit</button></form>`,
+            ),
+          );
+      }
+      return leave(reply, settled);
+    },
+  );
+
+  fastify.get<{ Params: { ref: string } }>('/mobile-money/redirect/:ref', async (request, reply) => {
+    const found = await stepCharge(request.params.ref, 'REDIRECT');
+    if (!found) return reply.status(410).type('text/html').send(stepPage('This step is no longer open.', ''));
+    return reply
+      .type('text/html')
+      .send(
+        stepPage(
+          'Approve on your network',
+          `<form method="post"><button name="decision" value="approve">Approve</button><button name="decision" value="decline">Decline</button></form>`,
+        ),
+      );
+  });
+
+  fastify.post<{ Params: { ref: string }; Body: { decision?: string } }>(
+    '/mobile-money/redirect/:ref',
+    async (request, reply) => {
+      const found = await stepCharge(request.params.ref, 'REDIRECT');
+      if (!found) return reply.status(410).type('text/html').send(stepPage('This step is no longer open.', ''));
+      const settled =
+        request.body?.decision === 'approve'
+          ? await finish(found.payment, found.flow)
+          : await simulator.apply(found.payment.id, 'customer_rejected');
+      await flows.put(found.payment.id, { ...found.flow, index: found.flow.index + 1 });
+      return leave(reply, settled);
+    },
+  );
 
   fastify.get<{ Params: { ref: string } }>('/checkout/:ref', async (request, reply) => {
     const payment = await loadPayment(request.params.ref);
