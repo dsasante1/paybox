@@ -409,6 +409,7 @@ export async function buildApp(context: PayboxContext): Promise<FastifyInstance>
           allowAnyKey: context.config.security.allowAnyKey,
           autoAdvance: context.config.simulation.autoAdvance,
           autoAdvanceDelayMs: context.config.simulation.autoAdvanceDelayMs,
+          autoApproveSubCustomers: context.config.providers.wewire?.autoApproveSubCustomers === true,
         });
       },
       { prefix: '/wewire' },

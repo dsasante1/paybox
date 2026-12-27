@@ -26,6 +26,8 @@ import {
   type AfricaChannel,
 } from './ghana.js';
 import { allPairs, convertMinor, quote } from './rates.js';
+import { WewireOnboarding, onboardingStatusOf, onboardingStore, serializeDepositTransaction } from './onboarding.js';
+import { registerOnboardingRoutes } from './routes-onboarding.js';
 import {
   africaStatus,
   balanceWindows,
@@ -48,6 +50,7 @@ import {
   conversionPreviewSchema,
   createBeneficiarySchema,
   createSubCustomerSchema,
+  subCustomerListSchema,
   creditWalletSchema,
   disbursementSchema,
   initiatePayoutSchema,
@@ -68,6 +71,17 @@ export interface WewirePluginOptions {
   allowAnyKey?: boolean;
   autoAdvance?: boolean;
   autoAdvanceDelayMs?: number;
+  /**
+   * Sub-customer onboarding. The API's context builds one and registers its
+   * jobs; without it the plugin builds its own, whose reviews and
+   * provisioning wait for a scheduler that knows them.
+   */
+  onboarding?: WewireOnboarding;
+  /**
+   * `providers.wewire.autoApproveSubCustomers`: approve KYC (and an
+   * individual's EDD) at creation instead of starting at `DRAFT`.
+   */
+  autoApproveSubCustomers?: boolean;
 }
 
 const PROVIDER = 'wewire' as const;
@@ -98,6 +112,7 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
   const { engine, simulator, storage, clock, ids, random } = options;
   const autoAdvance = options.autoAdvance ?? true;
   const autoAdvanceDelayMs = options.autoAdvanceDelayMs ?? 3_000;
+  const onboarding = options.onboarding ?? new WewireOnboarding({ engine, storage, clock, ids });
 
   fastify.setErrorHandler((error, _request, reply) => {
     const mapped = toWewireError(error);
@@ -226,6 +241,25 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
     return subaccount;
   }
 
+  /**
+   * "A sub-customer must pass KYC before it can transact." WeWire's code for
+   * transacting before KYC is complete is `BUSINESS_KYC_INCOMPLETE`
+   * ("calling restricted endpoints before submitting full KYC for the
+   * business or sub-customer").
+   */
+  async function requireApprovedSubCustomer(id: string): Promise<Subaccount> {
+    const subaccount = await requireSubCustomer(id);
+    const status = onboardingStatusOf(subaccount);
+    if (status !== 'APPROVED') {
+      throw new PayboxError(
+        'validation_failed',
+        `Sub-customer "${id}" has not passed KYC (onboardingStatus is ${status}).`,
+        { details: { wewireCode: 'BUSINESS_KYC_INCOMPLETE' } },
+      );
+    }
+    return subaccount;
+  }
+
   async function beneficiaryAccounts(beneficiaryId: string): Promise<TransferRecipient[]> {
     const { items } = await storage.recipients.list({ limit: 1000 });
     return items.filter(
@@ -341,7 +375,7 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
 
       const sourceMinor = toMinor(body.amount, body.from);
       const subCustomerId = body.subCustomerId ?? null;
-      if (subCustomerId) await requireSubCustomer(subCustomerId);
+      if (subCustomerId) await requireApprovedSubCustomer(subCustomerId);
 
       // Cross-currency: the adapter quotes, the engine records. Two integer
       // amounts and the rate that produced them — core never converts.
@@ -405,10 +439,11 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
     const owner = query.subCustomerId ?? null;
     const { windows } = await ledgerWindows(owner);
 
-    const [transfers, payments, refunds] = await Promise.all([
+    const [transfers, payments, refunds, deposits] = await Promise.all([
       storage.transfers.list({ limit: 1000 }),
       storage.payments.list({ provider: PROVIDER, limit: 1000 }),
       storage.refunds.list({ limit: 1000 }),
+      onboardingStore(storage, clock).deposits(),
     ]);
 
     const rows = [
@@ -434,6 +469,14 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
           subCustomerId: null,
           body: serializeRefundTransaction(refund, { balance: windows.get(refund.id) }),
         })),
+      // A virtual-account deposit: "writes a CREDIT record discoverable via
+      // GET /v1/transactions".
+      ...deposits.map((deposit) => ({
+        createdAt: deposit.createdAt,
+        type: 'CREDIT',
+        subCustomerId: deposit.subCustomerId,
+        body: serializeDepositTransaction(deposit),
+      })),
     ];
 
     const filtered = rows
@@ -482,6 +525,9 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
         const { windows } = await ledgerWindows(null);
         return reply.send(serializeRefundTransaction(refund, { balance: windows.get(refund.id) }));
       }
+
+      const deposit = await onboardingStore(storage, clock).deposit(transactionId);
+      if (deposit) return reply.send(serializeDepositTransaction(deposit));
 
       throw new PayboxError('not_found', `No transaction "${transactionId}".`);
     },
@@ -837,14 +883,36 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
 
   /* ---------------------------- sub-customers ---------------------------- */
 
-  /** `POST /v1/subcustomers`. */
+  /**
+   * `POST /v1/subcustomers`. WeWire's reference answers `200` with the entity
+   * (llms-full.txt, read 2026-12-04), not `201`.
+   */
   fastify.post('/v1/subcustomers', async (request, reply) => {
     authenticate(request);
     const body = createSubCustomerSchema.parse(request.body);
 
+    const existing = (await storage.subaccounts.list({ provider: PROVIDER, limit: 1000 })).items;
+    if (body.referenceId && existing.some((row) => row.metadata.wewire_reference_id === body.referenceId)) {
+      throw new PayboxError(
+        'validation_failed',
+        `A sub-customer with referenceId "${body.referenceId}" already exists.`,
+      );
+    }
+    if (existing.some((row) => row.primaryContactEmail === body.email)) {
+      throw new PayboxError(
+        'validation_failed',
+        `A sub-customer with email "${body.email}" already exists.`,
+      );
+    }
+
+    const name =
+      body.type === 'BUSINESS'
+        ? (body.businessName as string)
+        : `${body.firstName as string} ${body.lastName as string}`;
+
     const subaccount = await engine.createSubaccount({
       provider: PROVIDER,
-      businessName: body.name,
+      businessName: name,
       // A WeWire sub-customer has no settlement bank of its own: the platform
       // holds the balance and settles from one place.
       settlementBank: 'wewire',
@@ -852,36 +920,66 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
       percentageCharge: 0,
       currency: 'USD',
       primaryContactEmail: body.email,
-      primaryContactName: body.name,
-      primaryContactPhone: body.phone ?? null,
+      primaryContactName: name,
+      primaryContactPhone: null,
       countryCode: body.country,
       metadata: {
         wewire_type: body.type,
-        wewire_kyc_status: 'APPROVED',
-        ...(body.occupationCode ? { wewire_occupation_code: body.occupationCode } : {}),
-        ...(body.metadata ?? {}),
+        wewire_purpose: body.purpose,
+        // WeWire creates a sub-customer at DRAFT. The switch approves it at
+        // once, EDD included, for a test that only exercises the money.
+        wewire_onboarding_status: options.autoApproveSubCustomers ? 'APPROVED' : 'DRAFT',
+        ...(body.type === 'INDIVIDUAL'
+          ? { wewire_enhanced_kyc_status: options.autoApproveSubCustomers ? 'APPROVED' : 'NOT_STARTED' }
+          : {}),
+        ...(body.businessType ? { wewire_business_type: body.businessType } : {}),
+        ...(body.referenceId ? { wewire_reference_id: body.referenceId } : {}),
       },
     });
 
-    return reply.status(201).send(serializeSubCustomer(subaccount));
+    return reply.send(serializeSubCustomer(subaccount));
   });
 
-  /** `GET /v1/subcustomers`. */
+  /** `GET /v1/subcustomers`, with every filter WeWire documents. */
   fastify.get('/v1/subcustomers', async (request, reply) => {
     authenticate(request);
-    const query = listQuerySchema.parse(request.query ?? {});
+    const query = subCustomerListSchema.parse(request.query ?? {});
+    const onboarding = query.onboardingStatus?.split(',').map((value) => value.trim());
     const { items } = await storage.subaccounts.list({ provider: PROVIDER, limit: 1000 });
-    return reply.send(paged(items.map(serializeSubCustomer), query.page, query.limit));
+    const matched = items.map(serializeSubCustomer).filter((entity) => {
+      if (query.status && entity.status !== query.status) return false;
+      if (onboarding && !onboarding.includes(entity.onboardingStatus as string)) return false;
+      if (query.type && entity.type !== query.type) return false;
+      if (query.country && entity.country !== query.country.toUpperCase()) return false;
+      if (query.purpose && !(entity.purpose as string[]).includes(query.purpose)) return false;
+      if (query.email && entity.email !== query.email) return false;
+      return true;
+    });
+    return reply.send(paged(matched, query.page, query.limit));
   });
 
-  /** `GET /v1/subcustomers/:subCustomerId`. */
+  /**
+   * `GET /v1/subcustomers/:subCustomerId` -- "Get subcustomer by ID or Email
+   * or Reference ID": one path parameter, three ways to resolve it.
+   */
   fastify.get<{ Params: { subCustomerId: string } }>(
     '/v1/subcustomers/:subCustomerId',
     async (request, reply) => {
       authenticate(request);
-      return reply.send(serializeSubCustomer(await requireSubCustomer(request.params.subCustomerId)));
+      return reply.send(serializeSubCustomer(await lookupSubCustomer(request.params.subCustomerId)));
     },
   );
+
+  async function lookupSubCustomer(key: string): Promise<Subaccount> {
+    const direct = await storage.subaccounts.byId(key);
+    if (direct && direct.provider === PROVIDER) return direct;
+    const { items } = await storage.subaccounts.list({ provider: PROVIDER, limit: 1000 });
+    const found = items.find(
+      (row) => row.primaryContactEmail === key || row.metadata.wewire_reference_id === key,
+    );
+    if (!found) throw new PayboxError('not_found', `No sub-customer "${key}".`);
+    return found;
+  }
 
   /** `PATCH /v1/subcustomers/:subCustomerId/archive`. */
   fastify.patch<{ Params: { subCustomerId: string } }>(
@@ -1044,6 +1142,16 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
       mobileMoney: Object.entries(MOBILE_MONEY_CODES).map(([code, name]) => ({ code, name })),
       banks: Object.entries(BANK_CODES).map(([code, name]) => ({ code, name })),
     });
+  });
+
+  registerOnboardingRoutes(fastify, {
+    storage,
+    clock,
+    ids,
+    baseUrl: options.baseUrl,
+    onboarding,
+    authenticate,
+    requireSubCustomer,
   });
 
   void simulator;

@@ -64,6 +64,19 @@ export {
   type BalanceWindow,
   type WewirePage,
 } from './serializers.js';
-export { WewireWebhookFormatter } from './webhook.js';
+export { WewireWebhookFormatter, WEWIRE_PASSTHROUGH_EVENTS } from './webhook.js';
+export {
+  WewireOnboarding,
+  onboardingStore,
+  WEWIRE_KYC_REVIEW_JOB,
+  WEWIRE_ACCOUNT_PROVISION_JOB,
+  REVIEW_DELAY_MS,
+  PROVISION_STEP_MS,
+  kycRequirements,
+  postcodeComplete,
+  type OnboardingStatus,
+  type EnhancedKycStatus,
+  type Feedback,
+} from './onboarding.js';
 export { wewirePlugin, registerWewire, type WewirePluginOptions } from './routes.js';
 export { WEWIRE_COVERAGE } from './coverage.js';

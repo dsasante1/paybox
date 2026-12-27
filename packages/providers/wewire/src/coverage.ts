@@ -71,12 +71,77 @@ export const WEWIRE_COVERAGE: CoverageManifest = {
     {
       method: 'POST',
       path: '/v1/subcustomers',
-      status: 'partial',
-      note: 'Created APPROVED. There is no KYC review lifecycle.',
+      status: 'compatible',
+      note: 'Created DRAFT, as at WeWire. providers.wewire.autoApproveSubCustomers approves at creation.',
     },
     { method: 'GET', path: '/v1/subcustomers', status: 'compatible' },
     { method: 'GET', path: '/v1/subcustomers/:subCustomerId', status: 'compatible' },
     { method: 'PATCH', path: '/v1/subcustomers/:subCustomerId/archive', status: 'compatible' },
+
+    /* sub-customer KYC */
+    {
+      method: 'POST',
+      path: '/v1/subcustomers/:subCustomerId/kyc',
+      status: 'partial',
+      note: 'Files are checked (type, size) and not kept. An individual is decided with the emulator-only decision route, as WeWire leaves it to a person.',
+    },
+    {
+      method: 'GET',
+      path: '/v1/subcustomers/:subCustomerId/kyc-link',
+      status: 'partial',
+      note: "The link opens paybox's page, which stands in for ID capture, liveness and EDD.",
+    },
+    {
+      method: 'GET',
+      path: '/v1/subcustomers/:subCustomerId/kyc-requirements',
+      status: 'partial',
+      note: "Document group names are paybox's; WeWire publishes the types, not the groups.",
+    },
+    { method: 'POST', path: '/v1/subcustomers/:subCustomerId/documents', status: 'compatible' },
+    { method: 'POST', path: '/v1/subcustomers/:subCustomerId/kyc/submit', status: 'compatible' },
+    { method: 'POST', path: '/v1/subcustomers/:subCustomerId/beneficial-owners', status: 'compatible' },
+    { method: 'GET', path: '/v1/subcustomers/:subCustomerId/beneficial-owners', status: 'compatible' },
+    {
+      method: 'GET',
+      path: '/v1/subcustomers/:subCustomerId/beneficial-owners/:ownerId',
+      status: 'compatible',
+    },
+    {
+      method: 'PATCH',
+      path: '/v1/subcustomers/:subCustomerId/beneficial-owners/:ownerId',
+      status: 'compatible',
+    },
+    {
+      method: 'DELETE',
+      path: '/v1/subcustomers/:subCustomerId/beneficial-owners/:ownerId',
+      status: 'compatible',
+    },
+
+    /* virtual accounts */
+    {
+      method: 'POST',
+      path: '/v1/subcustomers/:subCustomerId/accounts/request',
+      status: 'partial',
+      note: 'USD, GHS and the location rules are enforced; the higher-risk-jurisdiction extras for EUR/GBP issued OTHER are not.',
+    },
+    { method: 'GET', path: '/v1/subcustomers/:subCustomerId/accounts', status: 'compatible' },
+    { method: 'GET', path: '/v1/subcustomers/:subCustomerId/accounts/:accountId', status: 'compatible' },
+    {
+      method: 'PATCH',
+      path: '/v1/subcustomers/:subCustomerId/accounts/:accountId/suspend',
+      status: 'compatible',
+    },
+    {
+      method: 'PATCH',
+      path: '/v1/subcustomers/:subCustomerId/accounts/:accountId/reactivate',
+      status: 'compatible',
+    },
+    {
+      method: 'POST',
+      path: '/v1/subcustomers/:subCustomerId/accounts/:accountId/simulate-deposit',
+      status: 'partial',
+      note: "WeWire's own sandbox endpoint. Its response body is unpublished; paybox's carries the transactionId.",
+    },
 
     /* africa (ghana corridor) */
     { method: 'POST', path: '/v1/collections', status: 'compatible' },
@@ -95,6 +160,26 @@ export const WEWIRE_COVERAGE: CoverageManifest = {
       status: 'emulator-only',
       note: 'WeWire funds a wallet by someone paying into a virtual account. Without this a fresh emulator has no balance and every payout fails.',
     },
+    {
+      method: 'POST',
+      path: '/paybox/subcustomers/:subCustomerId/kyc-decision',
+      status: 'emulator-only',
+      note: 'Decides a review (and an individual\'s EDD) the way "your WeWire contact" does in the sandbox.',
+    },
+    {
+      method: 'GET',
+      path: '/paybox/kyc/:subCustomerId',
+      status: 'emulator-only',
+      note: 'The hosted KYC page kyc-link opens.',
+    },
+    { method: 'POST', path: '/paybox/kyc/:subCustomerId', status: 'emulator-only' },
+    {
+      method: 'GET',
+      path: '/paybox/beneficial-owners/:ownerId/verify',
+      status: 'emulator-only',
+      note: "A sole proprietor's hosted verification step.",
+    },
+    { method: 'POST', path: '/paybox/beneficial-owners/:ownerId/verify', status: 'emulator-only' },
     {
       method: 'GET',
       path: '/paybox/ghana-codes',

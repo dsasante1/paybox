@@ -624,13 +624,28 @@ describe('sub-customers', () => {
   it('creates one and keeps its wallet separate from the platform’s', async () => {
     const created = await post('/v1/subcustomers', {
       type: 'INDIVIDUAL',
-      name: 'Kofi Mensah',
+      firstName: 'Kofi',
+      lastName: 'Mensah',
       email: 'kofi@example.com',
       country: 'GHA',
+      purpose: ['PAYOUT'],
     });
-    expect(created.statusCode).toBe(201);
+    // `SubCustomersController_createSubCustomer` answers 200 (llms-full.txt,
+    // read 2026-12-04).
+    expect(created.statusCode).toBe(200);
     const id = created.json().id as string;
-    expect(created.json().kycStatus).toBe('APPROVED');
+    expect(created.json()).toMatchObject({
+      name: 'Kofi Mensah',
+      status: 'ACTIVE',
+      type: 'INDIVIDUAL',
+      purpose: ['PAYOUT'],
+      // "Create a sub-customer record in DRAFT." KYC and EDD follow
+      // (tests/wewire-onboarding.test.ts).
+      onboardingStatus: 'DRAFT',
+      enhancedKycStatus: 'NOT_STARTED',
+      businessId: 'paybox-local-business',
+    });
+    expect(created.json().kycStatus).toBeUndefined();
 
     const platformBalance = await fundWallet('USD', 100);
     await post('/paybox/wallets/credit', { currency: 'USD', amount: 250, subCustomerId: id });
@@ -644,12 +659,79 @@ describe('sub-customers', () => {
     expect(sub.json().data[0].subCustomerId).toBe(id);
   });
 
-  it('archives one', async () => {
-    const created = await post('/v1/subcustomers', {
-      name: 'Acme Ltd',
+  it('enforces the per-type required fields', async () => {
+    const individual = await post('/v1/subcustomers', {
+      type: 'INDIVIDUAL',
+      email: 'no-name@example.com',
+      country: 'GHA',
+      purpose: ['PAYOUT'],
+    });
+    expect(individual.statusCode).toBe(400);
+
+    const business = await post('/v1/subcustomers', {
+      type: 'BUSINESS',
+      businessName: 'Acme Ltd',
       email: 'ap@acme.example',
       country: 'GHA',
+      purpose: ['COLLECTION'],
+    });
+    // `businessType` is required when type is BUSINESS.
+    expect(business.statusCode).toBe(400);
+
+    const noPurpose = await post('/v1/subcustomers', {
+      type: 'INDIVIDUAL',
+      firstName: 'Ama',
+      lastName: 'Owusu',
+      email: 'ama@example.com',
+      country: 'GHA',
+    });
+    expect(noPurpose.statusCode).toBe(400);
+  });
+
+  it('resolves one by id, email or referenceId, and filters the list', async () => {
+    const created = (
+      await post('/v1/subcustomers', {
+        type: 'BUSINESS',
+        businessName: 'Acme Ltd',
+        businessType: 'GENERAL_BUSINESS',
+        email: 'ap@acme.example',
+        country: 'GHA',
+        purpose: ['COLLECTION'],
+        referenceId: 'acme-001',
+      })
+    ).json();
+    // "Always NOT_STARTED for business subcustomers."
+    expect(created.enhancedKycStatus).toBe('NOT_STARTED');
+
+    for (const key of [created.id, 'ap@acme.example', 'acme-001']) {
+      expect((await get(`/v1/subcustomers/${encodeURIComponent(key)}`)).json().id).toBe(created.id);
+    }
+
+    const duplicate = await post('/v1/subcustomers', {
       type: 'BUSINESS',
+      businessName: 'Acme Two',
+      businessType: 'GENERAL_BUSINESS',
+      email: 'other@acme.example',
+      country: 'GHA',
+      purpose: ['COLLECTION'],
+      referenceId: 'acme-001',
+    });
+    expect(duplicate.statusCode).toBe(400);
+
+    expect((await get('/v1/subcustomers?purpose=COLLECTION')).json().totalItems).toBe(1);
+    expect((await get('/v1/subcustomers?purpose=PAYOUT')).json().totalItems).toBe(0);
+    expect((await get('/v1/subcustomers?onboardingStatus=DRAFT,APPROVED')).json().totalItems).toBe(1);
+    expect((await get('/v1/subcustomers?type=INDIVIDUAL')).json().totalItems).toBe(0);
+  });
+
+  it('archives one', async () => {
+    const created = await post('/v1/subcustomers', {
+      type: 'BUSINESS',
+      businessName: 'Acme Ltd',
+      businessType: 'SOLE_PROPRIETORSHIP',
+      email: 'ap@acme.example',
+      country: 'GHA',
+      purpose: ['PAYOUT'],
     });
     const archived = await patch(`/v1/subcustomers/${created.json().id}/archive`, {});
     expect(archived.json().status).toBe('ARCHIVED');

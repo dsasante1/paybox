@@ -72,7 +72,13 @@ import {
   toTinggStatus,
   type TinggCredentials,
 } from '@paybox/tingg';
-import { WewireWebhookFormatter, generateWewireKeys } from '@paybox/wewire';
+import {
+  WEWIRE_ACCOUNT_PROVISION_JOB,
+  WEWIRE_KYC_REVIEW_JOB,
+  WewireOnboarding,
+  WewireWebhookFormatter,
+  generateWewireKeys,
+} from '@paybox/wewire';
 import { WiseWebhookFormatter, generateWiseKeys } from '@paybox/wise';
 import type { PayboxConfig } from './config.js';
 import { PayboxLogger, type LogEntry } from './logger.js';
@@ -490,6 +496,12 @@ export async function buildContext(options: BuildContextOptions): Promise<Paybox
   scheduler.register(BACHS_SUBSCRIPTION_RENEW_JOB, bachsBilling.handleRenewJob);
   scheduler.register(BACHS_SUBSCRIPTION_RETRY_JOB, bachsBilling.handleRetryJob);
   bus.on('payment.successful', bachsBilling.onPaymentSuccessful);
+  // WeWire's sandbox reviews a business a few seconds after it reaches
+  // IN_REVIEW, and provisions a virtual account in steps (onboarding.ts).
+  // The plugin builds its own WewireOnboarding; all its state is in storage.
+  const wewireOnboarding = new WewireOnboarding({ engine, storage, clock, ids });
+  scheduler.register(WEWIRE_KYC_REVIEW_JOB, wewireOnboarding.handleReviewJob);
+  scheduler.register(WEWIRE_ACCOUNT_PROVISION_JOB, wewireOnboarding.handleProvisionJob);
   // Stripe's `resume_on_payment_success`: a resumed subscription whose first
   // charge fails goes back to `paused` (providers/stripe/src/pause.ts).
   const stripeResume = new StripeResumeWatcher({ storage, engine, now: () => clock.nowISO() });
