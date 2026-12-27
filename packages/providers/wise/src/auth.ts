@@ -72,6 +72,11 @@ export function assertWiseCredentials(
   return token;
 }
 
-export function generateWiseKeys(token: string): { apiToken: string } {
-  return { apiToken: `wise_test_local_${token}` };
+/**
+ * The local API token, and the HMAC secret Wise would share at onboarding for
+ * signed uploads (guides/developer/auth-and-security/hmac). Both come from
+ * the same token, so adding the secret drew nothing new from the id stream.
+ */
+export function generateWiseKeys(token: string): { apiToken: string; hmacSecret: string } {
+  return { apiToken: `wise_test_local_${token}`, hmacSecret: `wise_hmac_test_local_${token}` };
 }

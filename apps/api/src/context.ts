@@ -126,7 +126,7 @@ export interface PayboxContext {
   /** WeWire has one key, sent verbatim in `ww-api-key`. */
   wewireKeys: { secretKey: string };
   /** Wise uses a bearer token; its webhooks are RSA-signed, not shared-secret. */
-  wiseKeys: { apiToken: string };
+  wiseKeys: { apiToken: string; hmacSecret: string };
   /**
    * Bachs has one secret key; webhook signing secrets are per endpoint and
    * minted when one is registered. The organization id is what every Bachs
