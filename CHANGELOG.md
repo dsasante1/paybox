@@ -156,6 +156,13 @@ New features the providers published, now built too:
   deleted or suspended Bachs app's tokens stop at once, whatever was in
   flight. A `Stripe-Version` carrying a beta flag (`…endive; foo_beta=v1`) is
   read as the version before the `;`.
+- **Kora: server calls take the secret key.** A test public key
+  (`pk_test_…`) on any Kora API call is now a `401` that says to use the
+  secret key, as Kora's card guide does; the public key is for Kora's
+  client-side checkout. `PAYBOX_ALLOW_ANY_KEY=1` lifts it (#59).
+- **Security:** fastify 5.12.10 (four high advisories, including
+  CVE-2026-147697) and semver 7.8.6 (a medium ReDoS reached through fastify),
+  both lockfile-only (#58).
 
 ## 0.6.0 — 2026-12-04
 
