@@ -36,7 +36,11 @@ export interface PayboxConfig {
      */
     virtualDate: boolean;
   };
-  providers: Record<string, { enabled: boolean }>;
+  /**
+   * Per-provider switches. `cashDeposits` is Quid's: branch cash deposit,
+   * off by default because Quid has it off (docs/quiddpay.md).
+   */
+  providers: Record<string, { enabled: boolean; cashDeposits?: boolean }>;
   security: {
     /** Accept keys that are not sk_test_*. Never accepts sk_live_*. */
     allowAnyKey: boolean;
