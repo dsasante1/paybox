@@ -323,10 +323,12 @@ a hosted-checkout product: you create a session, send the payer to
 checkout API too, so the whole flow runs locally.
 
 **There are no card payments**, because Quid has none. A payer picks one of
-three rails — `momo`, `bank_transfer`, `cash` — and the outcome of a
-mobile-money attempt is selected by the **phone number**, not the PIN. Bank
-transfers and cash slips stay pending until they are settled through Quid's own
-test endpoint, `POST /api/v1/test/payment-attempts/{ref}/simulate`.
+two rails — `momo` or `bank_transfer` — and the outcome of a mobile-money
+attempt is selected by the **phone number**, not the PIN. Bank transfers stay
+pending until they are settled through Quid's own test endpoint,
+`POST /api/v1/test/payment-attempts/{ref}/simulate`. Cash deposit is off, as it
+is at Quid; `providers.quiddpay.cashDeposits: true` turns the third rail back
+on ([configuration.md](configuration.md)).
 
 **Webhook** — three headers. The signature covers `<t>.<raw body>`, keyed with
 the endpoint's signing secret, with a 300-second tolerance:
@@ -428,6 +430,14 @@ disbursements use WeWire's published sandbox numbers.
 Every wallet starts at the opening float; `POST /wewire/paybox/wallets/credit`
 (emulator-only) stages a specific balance.
 
+Sub-customers start `DRAFT` and must pass KYC before they can pay out or be
+issued a virtual account, as at WeWire. A business is reviewed automatically
+a few virtual seconds after `POST …/kyc/submit`; an individual is decided with
+`POST /wewire/paybox/subcustomers/{id}/kyc-decision` (emulator-only), because
+WeWire's sandbox leaves that to a person. `providers.wewire.autoApproveSubCustomers:
+true` skips all of it. An `ACTIVE` virtual account takes WeWire's own
+`simulate-deposit`. See [wewire.md](wewire.md#sub-customer-kyc).
+
 **Webhook** — [Standard Webhooks](https://www.standardwebhooks.com): three
 headers, `webhook-id`, `webhook-timestamp`, `webhook-signature: v1,<base64>`,
 HMAC-SHA256 over `{id}.{timestamp}.{body}`. The key is the **base64-decoded
@@ -466,9 +476,10 @@ POST /v3/profiles/{profileId}/transfers/{id}/payments  { "type": "BALANCE" }   �
 ```
 
 A funding rejection is a **`201` with `status: REJECTED`**, not an HTTP error.
-Wise's sandbox drivers — `GET /v1/simulation/transfers/{id}/{status}` and
-`POST /v1/simulation/balance/topup` — are implemented as published, so a Wise
-sandbox script runs unchanged.
+Wise's sandbox drivers — `GET /v1/simulation/transfers/{id}/{status}`,
+`POST /v1/simulation/balance/topup` and, from 2026Q4,
+`POST /2026Q4/simulation/transfers/{id}/delivery-update` — are implemented as
+published, so a Wise sandbox script runs unchanged.
 
 **Webhook** — `X-Signature-SHA256`, base64 **RSA-SHA256** over the raw body:
 the only asymmetric scheme here. Your verifier holds no secret; it fetches the

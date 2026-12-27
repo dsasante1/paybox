@@ -5,6 +5,158 @@ What each published version of `paybox-emulator` (npm) and `dsasante1/paybox`
 merging to `main` publishes nothing, and everything under **Unreleased** goes
 out with the next tag — see [docs/releasing.md](docs/releasing.md).
 
+## Unreleased
+
+Every adapter was re-checked against its provider's documentation as published
+on 2026-12-04. Where a provider changed, paybox follows; each provider page in
+`docs/` lists what was checked and what is still not implemented.
+
+- **Stripe: Endive.** A request sending `Stripe-Version: 2026-09-30.endive` (or
+  any later version) that includes `payment_method_types` on a PaymentIntent
+  (create, update, confirm), a SetupIntent (create, update) or a Checkout
+  Session is refused with `parameter_unknown`, as Endive does. Without the
+  header nothing changes: paybox's account version is still Dahlia. Checkout
+  Sessions take and echo `allowed_payment_method_types`. A session's `ui_mode`
+  is now `hosted_page`; it was `hosted`, which no version has ever used.
+- **Wise: 2026Q4.** Transfers carry `type` (always `standard`).
+  `transfers#state-change` now honours the subscription's `delivery.version`
+  (`2.0.0`, `4.0.0`, or `4.1.0` with `data.type`), and the subscription
+  endpoints report the version that was asked for. New sandbox endpoint
+  `POST /{version}/simulation/transfers/{id}/delivery-update` (2026Q4 and
+  later) sends a `transfers#delivery-update` webhook.
+- **Quid Payments.** Breaking, because Quid's own contract changed:
+  - Cash deposit is off by default, as it is at Quid: cash slips and cash
+    attempts answer `409 RAIL_UNAVAILABLE`, and `allowed_rails` no longer lists
+    `cash`. Set `providers.quiddpay.cashDeposits: true` to keep the old flow.
+  - `GET /payouts/{id}/evidence/{evidence_id}` is gone, and so is a payout's
+    `evidence` list. Use `GET /payouts/{id}/confirmation` (`/receipt` still
+    works) and its `Quid-Confirmation-Number` header.
+  - Payouts gain `paid_at`, `returned_at`, `confirmation_available` and the
+    `returned_*` / `return_status` fields. Recipients say
+    `purpose: "recipient"`, gain `verification_required`, and the recipient
+    endpoints add `category`, `groups`, `payout_method_enabled` and
+    `recipient_reference`.
+  - Deleting a recipient archives it (`status: inactive`) instead of removing
+    it; an archived recipient cannot be paid. New: `POST
+    /payouts/recipients/{id}/archive` and `PATCH /payouts/recipients/{id}`
+    (category only).
+  - The public checkout session and `checkout/options` follow the published
+    shapes (`line_items`, `theme`, `return_to_merchant_url`, banks with
+    branches, and more).
+- **WeWire: sub-customers reshaped.** `POST /v1/subcustomers` takes
+  `firstName`/`lastName` (individual) or `businessName` and `businessType`
+  (business), always requires `purpose`, takes an optional unique
+  `referenceId`, and answers `200`. The entity reports `purpose`,
+  `onboardingStatus`, `enhancedKycStatus`, `businessId` and `referenceId`
+  instead of `kycStatus` and `phone`. A sub-customer can be fetched by id,
+  email or `referenceId`, and the list takes every documented filter.
+- **Tingg.** `checkout-charge` now requires `customer_email`, `due_date`,
+  `invoice_number`, `request_description`, `is_offline` and
+  `payment_option_code`, as its reference page does. New sandbox endpoint
+  `POST /v3/checkout-api/simulation/request` pays a charged request at once.
+- **Kora.** Card and mobile-money charges refuse a `reference` shorter than
+  eight characters.
+- Paystack and Flutterwave had no change to anything paybox serves.
+
+New features the providers published, now built too:
+
+- **Stripe: pause and resume a subscription.** `POST /v1/subscriptions/{id}/pause`
+  (Endive) moves it to `paused`: no invoices, no new periods, and
+  `status_details.paused` says when and why. `POST …/resume` takes
+  `billing_cycle_anchor` (`now`, the default, bills at once; `unchanged` keeps
+  the cycle) and `payment_behavior: resume_on_payment_success`.
+  `customer.subscription.paused` and `.resumed` are sent. `paused` is a new
+  canonical subscription status in core; no other adapter produces it.
+- **Quid Payments: recipient groups, payout pricing, payout batches and CSV
+  imports.** Groups organise recipients (`group_ids` on a recipient now
+  works). `GET /payouts/pricing` describes the fee the quote charges. A batch
+  is a draft of up to 500 items, quoted (`terms_hash`, five minutes) and
+  submitted whole or not at all; versions, cancel, replacement, items and a
+  masked CSV export are there. CSV imports preview recipients or payouts row by
+  row; accepting one is a dashboard action at Quid, so paybox adds
+  `POST /quiddpay/paybox/payout-imports/{id}/accept`.
+- **Bachs: apps (OAuth), seller access, account closure and compliance files.**
+  An app registered with `POST /bachs/paybox/apps` runs Bachs' whole OAuth
+  flow: an approval page, PKCE S256, one-hour access tokens scoped to the
+  approved permissions, rotating refresh tokens (a reused one ends the
+  connection), revocation, and `app.deauthorized` for every way a connection
+  ends. Accounts take `dashboard` modes, login links and invites;
+  `closure-check` and `DELETE /v1/accounts/{id}` close one soft; and
+  `POST /v1/files` uploads private compliance files.
+- **Wise: the rest of 2026Q4.** Account details by id, the GB business lookup,
+  case file uploads, GPI tracking, SAML single sign-on, and Bring Your Own PSP
+  settlement allocations, HMAC-signed exactly as Wise publishes (its test
+  vector is pinned in the suite), with the funds simulation and the
+  `settlement#funds-received` and `allocations#state-changed` webhooks. The
+  HMAC secret is printed in the startup banner.
+- **Kora: every step-up.** Kora's published test cards now follow their own
+  paths: no authentication, `PIN`, `PIN` then `OTP`, 3-D Secure (on paybox's
+  secure page), `AVS` and Verve `CARD_ENROLL`, plus the insufficient-funds
+  card. A wrong PIN, OTP or address keeps the step with `attempts_left`; the
+  third fails it with Kora's message. Kora's mobile-money numbers follow its
+  table (OTP first for GHS, XOF and TZS; straight to the STK prompt for KES,
+  XAF and EGP), and a number ending `0004` reaches the `REDIRECT` step on
+  paybox's telco page. Any other card or number behaves as before.
+- **WeWire: sub-customer KYC and virtual accounts.** Breaking: a new
+  sub-customer starts `DRAFT`, as at WeWire, and cannot pay out
+  (`400 BUSINESS_KYC_INCOMPLETE`) until it is `APPROVED`. Set
+  `providers.wewire.autoApproveSubCustomers: true` to keep the old
+  approved-at-creation behaviour; sub-customers created by 0.6.0 stay
+  approved. Individual KYC, business KYC (company details, documents,
+  beneficial owners, submission), hosted KYC links, Enhanced Due Diligence,
+  and the sandbox's automatic business review (a postcode like `SW1Y` or a
+  malformed US EIN comes back `RESUBMISSION` with `feedback`) are all served.
+  Virtual accounts in USD, EUR, GBP and GHS run `REQUESTED → PENDING →
+  ACTIVE` (or `DENIED` in an excluded location), can be suspended and
+  reactivated, and take WeWire's `simulate-deposit`, which credits the
+  sub-customer's wallet and appears in `GET /v1/transactions`. New webhooks:
+  `subcustomer.kyc_status_updated`, `subcustomer.enhanced_kyc_status_updated`,
+  `subcustomer.beneficial_owner.status_updated`,
+  `virtual_account.status_updated` and `transaction.pay_in`. An individual is
+  decided with the emulator-only `POST
+  /wewire/paybox/subcustomers/{id}/kyc-decision`, because WeWire leaves that
+  to "your WeWire contact".
+- **Quid Payments: part returns.** The emulator-only `POST
+  /quiddpay/paybox/payouts/{id}/return` has the rail return a paid payout in
+  part (`payout.partially_returned`; the payout stays `paid`) or in full
+  (`payout.returned`). A repeated `return_reference` credits nothing twice.
+  Payouts report cumulative `returned_principal_minor`/`returned_fee_minor`,
+  and `return_status` now reads `partial` or `full`, Quid's enum; it read
+  `returned`, which Quid never sends. `payout.approval_required`,
+  `payout.reconciled` and `payout.reconciliation_exception` stay unsent: Quid
+  sends them only in Live, and paybox emulates Test.
+- **Stripe: the rest of Endive that paybox's objects touch.** On an Endive
+  request every PaymentIntent carries `payment_record: null`: Stripe fills it
+  only for an account with Orchestration, which paybox's account has not.
+  Checkout Session create now reads `ui_mode`. `hosted_page` works as before.
+  `form`, `elements` and `embedded_page` are refused with `param: ui_mode`,
+  because Stripe.js draws them on your site and paybox does not emulate it.
+  Before, `ui_mode` was ignored and a hosted page served whatever was asked.
+- **Bachs: app distribution and publishing.** Apps take their details
+  (icon, description, links, support email, install URL, a reason per
+  permission) and start private. The emulator-only `POST
+  /bachs/paybox/apps/{id}/publish` runs Bachs' eight checks, including a
+  signed `app.webhook_test` your webhook must answer with a 2xx, and makes the
+  app unlisted or public. A published app is checked again before an edit
+  saves. `GET /bachs/paybox/app-directory` lists public apps, and the approval
+  page shows Bachs' warning for a private app and **Verified business** for a
+  published one. paybox never loads your links and has no live payments, so
+  the money-permission check always fails (docs/bachs.md).
+- **Rules the review of this release settled.** A `Stripe-Version` that is not
+  a dated version (`latest`, a typo) runs under the account version rather
+  than Endive; real Stripe would answer `400`. A Bachs subscription that
+  paybox's control API pauses charges nothing: renewals pass unbilled, plan
+  changes are refused, and recovery retries wait for the resume. The control
+  API's `POST /api/subscriptions/{id}/disable` now accepts only
+  `non_renewing`, `cancelled` or `paused`; any other status is a `400`.
+  Quid returns, payouts and batch submissions are serialised, so two identical
+  returns credit once and a batch is paid whole or not at all. A Bachs OAuth
+  code submitted twice at once makes one connection, and the second use ends
+  it, as a reuse does; a refresh token sent twice at once does the same. A
+  deleted or suspended Bachs app's tokens stop at once, whatever was in
+  flight. A `Stripe-Version` carrying a beta flag (`…endive; foo_beta=v1`) is
+  read as the version before the `;`.
+
 ## 0.6.0 — 2026-12-04
 
 - **Your app's clock** ([time.md](docs/time.md#your-apps-clock)). Most flaky
