@@ -12,6 +12,10 @@ import type { BachsState, StoredProduct, StoredUpload } from './state.js';
  */
 export const UPLOAD_MAX_BYTES = 20 * 1024 * 1024;
 export const DISPUTE_DOCUMENT_MAX_BYTES = 10 * 1024 * 1024;
+/** `POST /v1/files`: "JPEG, PNG and PDF are accepted, up to 10 MB." */
+export const COMPLIANCE_FILE_MAX_BYTES = 10 * 1024 * 1024;
+/** The purposes a compliance file may have. */
+export const COMPLIANCE_PURPOSES = ['identity_document', 'account_requirement'] as const;
 export const DISPUTE_DOCUMENT_TYPES = ['application/pdf', 'image/jpeg', 'image/png', 'image/gif'] as const;
 
 /** A product "supports at most 5 media items" (error reference, MEDIA_LIMIT_EXCEEDED). */
@@ -40,7 +44,7 @@ export function sniffMimeType(bytes: Buffer, declared: string | undefined): stri
 }
 
 /** One field's failure, in the validation shape every Bachs 400 uses. */
-function fieldError(field: string, message: string, missing = false): z.ZodError {
+export function fieldError(field: string, message: string, missing = false): z.ZodError {
   return new z.ZodError([
     missing
       ? { code: 'invalid_type', path: [field], message, expected: 'string', input: undefined }

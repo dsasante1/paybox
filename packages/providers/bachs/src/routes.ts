@@ -29,6 +29,8 @@ import { BachsTreasury } from './treasury.js';
 import { registerPortalRoutes } from './routes-portal.js';
 import { customerName, type PaymentContext, type PaymentInvoiceInfo } from './serializers.js';
 import { bachsState, type StoredRefund } from './state.js';
+import { BachsApps, registerAppRoutes, requiredPermission, grants, type StoredConnection } from './apps.js';
+import { PayboxError } from '@paybox/shared';
 
 export interface BachsPluginOptions {
   engine: PaymentEngine;
@@ -100,6 +102,33 @@ export const bachsPlugin: FastifyPluginAsync<BachsPluginOptions> = async (fastif
   const authenticate = (request: FastifyRequest): string =>
     assertBachsCredentials(request.headers.authorization, { allowAnyKey: options.allowAnyKey ?? false });
 
+  /**
+   * An app's access token (apps.ts). "It acts as the business that approved,
+   * with only the permissions it approved", and "Do not send your own secret
+   * key or X-Account-Id." Checked before every route, so a refused call never
+   * reaches a handler.
+   */
+  const apps = new BachsApps({ engine, storage, clock, ids });
+  const appConnections = new WeakMap<FastifyRequest, StoredConnection>();
+  const forbidden = () =>
+    new PayboxError('authentication_failed', 'API key does not have permission for this operation', {
+      details: { bachsCode: 'FORBIDDEN' },
+    });
+  fastify.addHook('preHandler', async (request) => {
+    const match = /^Bearer\s+(.+)$/i.exec(request.headers.authorization ?? '');
+    if (!match) return;
+    const { connection, isAppToken } = await apps.connectionForAccess(match[1]!.trim());
+    if (!isAppToken) return;
+    if (!connection) {
+      throw new PayboxError('authentication_failed', 'Invalid API key', { details: { bachsCode: 'UNAUTHORIZED' } });
+    }
+    if (request.headers['x-account-id'] !== undefined) throw forbidden();
+    const route = (request.routeOptions.url ?? request.url).slice(options.basePath.length) || '/';
+    const needed = requiredPermission(request.method, route);
+    if (!needed || !grants(connection.scopes, needed)) throw forbidden();
+    appConnections.set(request, connection);
+  });
+
   const billing = new BachsBilling({
     engine,
     storage,
@@ -167,6 +196,8 @@ export const bachsPlugin: FastifyPluginAsync<BachsPluginOptions> = async (fastif
     authenticate,
     actor: async (request) => {
       authenticate(request);
+      const connection = appConnections.get(request);
+      if (connection) return apps.actorFor(connection, state);
       return resolveActor(request, state, options.organizationId);
     },
     paymentContext,
@@ -192,6 +223,19 @@ export const bachsPlugin: FastifyPluginAsync<BachsPluginOptions> = async (fastif
   registerSettingsRoutes(fastify, ctx);
   registerPortalRoutes(fastify, ctx);
   registerWebhookRoutes(fastify, ctx);
+  registerAppRoutes(fastify, {
+    apps,
+    engine,
+    storage,
+    state,
+    clock,
+    ids,
+    baseUrl: options.baseUrl,
+    basePath: options.basePath,
+    authenticate,
+    organizationId: options.organizationId,
+    probe: (request) => options.dispatcher.probe(request),
+  });
 };
 
 /** Register the plugin under its own prefix, as the composition root does. */

@@ -341,4 +341,97 @@ describe('Bachs billing regressions', () => {
     const again = await api.del(`/v1/subscriptions/${subscription.id}`);
     expect(again.json().error_code).toBe('SUBSCRIPTION_ALREADY_CANCELED');
   });
+
+  it("charges nothing while paybox's tooling has a Bachs subscription paused, and bills again after resume", async () => {
+    const productId = await api.product();
+    const customerId = await api.customer();
+    const { subscription } = await api.subscribe(productId, customerId);
+    const core = await env.context.storage.subscriptions.byCode('bachs', subscription.id);
+    const paid = async () => (await sent(env, 'invoice.paid')).length;
+    const before = await paid();
+    const pause = await env.app.inject({ method: 'POST', url: `/api/subscriptions/${core!.id}/disable`, payload: { status: 'paused' } });
+    expect(pause.statusCode, pause.body).toBe(200);
+    await api.advance('65d');
+    expect(await paid()).toBe(before);
+    expect((await api.get(`/v1/subscriptions/${subscription.id}`)).json().status).toBe('paused');
+    await env.context.engine.transitionSubscription(core!.id, 'active', {});
+    await api.advance('31d');
+    expect(await paid()).toBe(before + 1);
+  });
+
+  it('does not retry a failed renewal on the card while the subscription is paused', async () => {
+    const productId = await api.product();
+    const customerId = await api.customer();
+    const { subscription } = await api.subscribe(productId, customerId, '4000000000000341');
+    await api.advance('30d');
+    expect((await sent(env, 'invoice.payment_failed')).map((event) => event.data.attempt_count)).toEqual([1]);
+    const core = await env.context.storage.subscriptions.byCode('bachs', subscription.id);
+    const pause = await env.app.inject({ method: 'POST', url: `/api/subscriptions/${core!.id}/disable`, payload: { status: 'paused' } });
+    expect(pause.statusCode, pause.body).toBe(200);
+    await api.advance('9d');
+    expect((await sent(env, 'invoice.payment_failed')).map((event) => event.data.attempt_count)).toEqual([1]);
+  });
+
+  it('refuses a plan change while paused, so no proration charges the card', async () => {
+    const basic = await api.product({ currency: 'USD', amount: '10.00' }, { billing_cycle: { interval: 'month', frequency: 1 } }, 'Basic');
+    const premium = await api.product({ currency: 'USD', amount: '30.00' }, { billing_cycle: { interval: 'month', frequency: 1 } }, 'Premium');
+    const customerId = await api.customer();
+    const { subscription } = await api.subscribe(basic, customerId, '4000000000000341');
+    const core = await env.context.storage.subscriptions.byCode('bachs', subscription.id);
+    const pause = await env.app.inject({ method: 'POST', url: `/api/subscriptions/${core!.id}/disable`, payload: { status: 'paused' } });
+    expect(pause.statusCode, pause.body).toBe(200);
+    const upgrade = await api.patch(`/v1/subscriptions/${subscription.id}`, { product_id: premium });
+    expect(upgrade.statusCode).toBe(400);
+    expect(upgrade.json().error_code).toBe('SUBSCRIPTION_NOT_MODIFIABLE');
+    expect(await sent(env, 'invoice.payment_failed')).toHaveLength(0);
+    expect((await env.context.storage.subscriptions.byId(core!.id))!.status).toBe('paused');
+  });
+
+  it('carries recovery on after a resume, and raises no new invoice while one is owed', async () => {
+    const productId = await api.product();
+    const customerId = await api.customer();
+    const { subscription } = await api.subscribe(productId, customerId, '4000000000000341');
+    await api.advance('30d');
+    expect((await sent(env, 'invoice.payment_failed')).map((event) => event.data.attempt_count)).toEqual([1]);
+    const core = await env.context.storage.subscriptions.byCode('bachs', subscription.id);
+    await env.app.inject({ method: 'POST', url: `/api/subscriptions/${core!.id}/disable`, payload: { status: 'paused' } });
+    await api.advance('20d');
+    // Nothing charged while paused.
+    expect((await sent(env, 'invoice.payment_failed')).map((event) => event.data.attempt_count)).toEqual([1]);
+    const createdBefore = (await sent(env, 'invoice.created')).length;
+    await env.context.engine.transitionSubscription(core!.id, 'active', {});
+    await api.advance('3d');
+    // The deferred day-1 retry ran after the resume.
+    expect((await sent(env, 'invoice.payment_failed')).map((event) => event.data.attempt_count)).toEqual([1, 2]);
+    await api.advance('20d');
+    // The next boundary passed while the invoice was owed: no second cycle invoice.
+    expect((await sent(env, 'invoice.created')).length).toBe(createdBefore);
+  });
+
+  it('retries the owed invoice on a card change after a resume', async () => {
+    const productId = await api.product();
+    const customerId = await api.customer();
+    const { subscription } = await api.subscribe(productId, customerId, '4000000000000341');
+    await api.advance('30d');
+    const core = await env.context.storage.subscriptions.byCode('bachs', subscription.id);
+    await env.app.inject({ method: 'POST', url: `/api/subscriptions/${core!.id}/disable`, payload: { status: 'paused' } });
+    await env.context.engine.transitionSubscription(core!.id, 'active', {});
+    expect((await api.get(`/v1/subscriptions/${subscription.id}`)).json().status).toBe('past_due');
+    const card = await api.saveCard(customerId, '5555555555554444');
+    await api.patch(`/v1/subscriptions/${subscription.id}`, { payment_method_id: card });
+    expect(await sent(env, 'invoice.paid')).toHaveLength(2);
+    expect((await api.get(`/v1/subscriptions/${subscription.id}`)).json().status).toBe('active');
+  });
+
+  it("refuses a status the control API's disable route does not stop renewals with", async () => {
+    const productId = await api.product();
+    const customerId = await api.customer();
+    const { subscription } = await api.subscribe(productId, customerId);
+    const core = await env.context.storage.subscriptions.byCode('bachs', subscription.id);
+    for (const status of ['attention', 'active', 'trialing', 'completed']) {
+      const response = await env.app.inject({ method: 'POST', url: `/api/subscriptions/${core!.id}/disable`, payload: { status } });
+      expect(response.statusCode, `${status}: ${response.body}`).toBe(400);
+    }
+    expect((await env.context.storage.subscriptions.byId(core!.id))!.status).toBe('active');
+  });
 });

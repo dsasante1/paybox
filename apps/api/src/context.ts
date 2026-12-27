@@ -53,6 +53,8 @@ import {
 import {
   BACHS_CHECKOUT_EXPIRE_JOB,
   BACHS_SUBSCRIPTION_RENEW_JOB,
+  BACHS_APP_EXPIRE_JOB,
+  BachsApps,
   BACHS_SUBSCRIPTION_RETRY_JOB,
   BachsBilling,
   BachsDisputes,
@@ -494,14 +496,17 @@ export async function buildContext(options: BuildContextOptions): Promise<Paybox
     recovery: config.bachs.subscriptionRecovery,
   });
   scheduler.register(BACHS_SUBSCRIPTION_RENEW_JOB, bachsBilling.handleRenewJob);
+  // Bachs app connections that nobody refreshed for 90 days end (apps.ts).
+  const bachsApps = new BachsApps({ engine, storage, clock, ids });
+  scheduler.register(BACHS_APP_EXPIRE_JOB, bachsApps.handleExpireJob);
   scheduler.register(BACHS_SUBSCRIPTION_RETRY_JOB, bachsBilling.handleRetryJob);
-  bus.on('payment.successful', bachsBilling.onPaymentSuccessful);
   // WeWire's sandbox reviews a business a few seconds after it reaches
   // IN_REVIEW, and provisions a virtual account in steps (onboarding.ts).
   // The plugin builds its own WewireOnboarding; all its state is in storage.
   const wewireOnboarding = new WewireOnboarding({ engine, storage, clock, ids });
   scheduler.register(WEWIRE_KYC_REVIEW_JOB, wewireOnboarding.handleReviewJob);
   scheduler.register(WEWIRE_ACCOUNT_PROVISION_JOB, wewireOnboarding.handleProvisionJob);
+  bus.on('payment.successful', bachsBilling.onPaymentSuccessful);
   // Stripe's `resume_on_payment_success`: a resumed subscription whose first
   // charge fails goes back to `paused` (providers/stripe/src/pause.ts).
   const stripeResume = new StripeResumeWatcher({ storage, engine, now: () => clock.nowISO() });

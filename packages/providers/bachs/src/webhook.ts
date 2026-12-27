@@ -91,8 +91,15 @@ export interface StoredBachsEvent {
     | 'conversion'
     | 'dispute'
     | 'account'
-    | 'transfer';
+    | 'transfer'
+    | 'app_authorization';
   entityId: string;
+  /**
+   * Who receives it, when that is not decided by its origin. Only
+   * `app.deauthorized` sets it: "Only your app receives it, on the webhook
+   * Bachs set up for that business".
+   */
+  endpointIds?: string[];
   /**
    * The account the event happened on, its origin (guides/webhooks/overview,
    * "Connect events"); absent for the platform's own. It decides who receives
@@ -169,7 +176,7 @@ export class BachsWebhookFormatter implements WebhookFormatter {
       const out: FormattedWebhook[] = [];
       for (const entry of stored) {
         if (!entry) continue;
-        out.push({ eventType: entry.type, body: entry.payload, ...(await this.#recipients(state, context.storage, entry.origin)) });
+        out.push({ eventType: entry.type, body: entry.payload, ...(await this.#recipientsOf(state, context.storage, entry)) });
       }
       return out;
     }
@@ -191,6 +198,7 @@ export class BachsWebhookFormatter implements WebhookFormatter {
         createdAt: event.createdAt,
         seq: seq + index,
         ...(origin ? { origin } : {}),
+        ...(draft.endpointIds ? { endpointIds: draft.endpointIds } : {}),
         payload: {
           id,
           type: draft.type,
@@ -199,7 +207,7 @@ export class BachsWebhookFormatter implements WebhookFormatter {
           // account, not the platform", and `account` repeats it: "present
           // only when the origin has a parent".
           organization_id: origin ?? this.#organizationId,
-          ...(origin ? { account: origin } : {}),
+          ...(origin && (await state.accounts.get(origin))?.parent ? { account: origin } : {}),
           data: draft.data,
         },
       });
@@ -221,7 +229,7 @@ export class BachsWebhookFormatter implements WebhookFormatter {
     );
     const out: FormattedWebhook[] = [];
     for (const entry of built) {
-      out.push({ eventType: entry.type, body: entry.payload, ...(await this.#recipients(state, context.storage, entry.origin)) });
+      out.push({ eventType: entry.type, body: entry.payload, ...(await this.#recipientsOf(state, context.storage, entry)) });
     }
     return out;
   }
@@ -233,11 +241,24 @@ export class BachsWebhookFormatter implements WebhookFormatter {
    * further." An endpoint registered with paybox's own control API has no
    * Bachs record and keeps receiving everything, as it always has.
    */
+  async #recipientsOf(
+    state: ReturnType<typeof bachsState>,
+    storage: Storage,
+    entry: StoredBachsEvent,
+  ): Promise<{ endpointIds: string[] }> {
+    if (entry.endpointIds) return { endpointIds: entry.endpointIds };
+    return this.#recipients(state, storage, entry.origin);
+  }
+
   async #recipients(
     state: ReturnType<typeof bachsState>,
     storage: Storage,
     origin: string | undefined,
   ): Promise<{ endpointIds: string[] }> {
+    // "The origin's parent receives it": only an account this platform owns
+    // has the platform as its parent. A business connected to an app is not
+    // one, so the platform's connect endpoints never see its events.
+    const child = origin !== undefined && (await state.accounts.get(origin))?.parent === this.#organizationId;
     const endpointIds: string[] = [];
     for (const endpoint of await storage.webhooks.listEndpoints()) {
       if (endpoint.provider !== PROVIDER) continue;
@@ -249,7 +270,7 @@ export class BachsWebhookFormatter implements WebhookFormatter {
       const owner = stored.account ?? null;
       const source = stored.eventSource;
       const own = owner === (origin ?? null) && (source === 'account' || source === 'all');
-      const parent = origin !== undefined && owner === null && (source === 'connect' || source === 'all');
+      const parent = child && owner === null && (source === 'connect' || source === 'all');
       if (own || parent) endpointIds.push(endpoint.id);
     }
     return { endpointIds };
@@ -300,6 +321,8 @@ export class BachsWebhookFormatter implements WebhookFormatter {
         return this.#disputeEvents(event, storage);
       case 'subaccount':
         return accountEvents(event);
+      case 'app_authorization':
+        return appEvents(event);
       default:
         return [];
     }
@@ -978,6 +1001,38 @@ export class BachsWebhookFormatter implements WebhookFormatter {
   }
 }
 
+/**
+ * `app.deauthorized` (guides/webhooks/events/app-deauthorized, read
+ * 2026-12-04): to the connection's own endpoint only, and to nobody when the
+ * app has no webhook. routes-apps.ts records the event.
+ */
+function appEvents(event: PayboxEvent): Draft[] {
+  if (event.type !== 'app.deauthorized') return [];
+  const data = event.data as {
+    connection: string;
+    account: string;
+    app: string;
+    reason: string;
+    endpoint: string | null;
+  };
+  return [
+    {
+      type: 'app.deauthorized',
+      entityType: 'app_authorization',
+      entityId: data.connection,
+      origin: data.account,
+      endpointIds: data.endpoint ? [data.endpoint] : [],
+      data: {
+        object: 'app_authorization',
+        id: data.connection,
+        account_id: data.account,
+        app_id: data.app,
+        reason: data.reason,
+      },
+    },
+  ];
+}
+
 interface Draft {
   type: string;
   entityType: StoredBachsEvent['entityType'];
@@ -985,6 +1040,8 @@ interface Draft {
   data: Record<string, unknown>;
   /** Overrides the canonical event's origin; null for the platform. */
   origin?: string | null;
+  /** Overrides who receives it (StoredBachsEvent.endpointIds). */
+  endpointIds?: string[];
 }
 
 /**

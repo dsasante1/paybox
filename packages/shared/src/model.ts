@@ -652,6 +652,8 @@ export interface PayboxEvent {
     | 'checkout'
     /** A Bachs currency conversion: a ledger movement with a lifecycle of its own. */
     | 'conversion'
+    /** A business's connection to a Bachs app (OAuth), which can end. */
+    | 'app_authorization'
     /** A Wise BYO-PSP settlement: funds received, and their allocation. */
     | 'settlement_allocation'
     /** A WeWire sub-customer's virtual account, and the deposits it receives. */

@@ -35,7 +35,7 @@ reaches a payment network, and it refuses live API keys.
 | Tingg | `/tingg` | 11 | **Partial** — [what works](docs/tingg.md) |
 | WeWire | `/wewire` | 46 | **Partial** — [what works](docs/wewire.md) |
 | Wise | `/wise` | 46 | **Partial** — [what works](docs/wise.md) |
-| Bachs | `/bachs` | 119 | **Partial** — [what works](docs/bachs.md) |
+| Bachs | `/bachs` | 139 | **Partial** — [what works](docs/bachs.md) |
 <!-- coverage:end -->
 
 Endpoint counts are generated from each adapter's coverage manifest and checked
