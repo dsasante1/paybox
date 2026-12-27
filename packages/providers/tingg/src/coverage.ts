@@ -26,6 +26,12 @@ export const TINGG_COVERAGE: CoverageManifest = {
     },
     { method: 'POST', path: '/v3/checkout-api/checkout/request', status: 'compatible' },
     { method: 'POST', path: '/v3/checkout-api/checkout-charge', status: 'compatible' },
+    {
+      method: 'POST',
+      path: '/v3/checkout-api/simulation/request',
+      status: 'compatible',
+      note: "Tingg's own sandbox step; settles a charged request at once.",
+    },
     { method: 'POST', path: '/v3/checkout-api/charge/request', status: 'compatible' },
     {
       method: 'GET',

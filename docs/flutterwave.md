@@ -24,6 +24,20 @@ Every shape below was verified against `developer.flutterwave.com/v3.0.0/docs`,
 read **2026-08-29**. Where a page is cited, that is the page the behaviour
 comes from.
 
+**Re-checked 2026-12-04: no change to what paybox serves.** Flutterwave's
+changelog (`developer.flutterwave.com/docs/changelog`) was last updated
+17 August 2026, before the verification above. Two things are new about the
+documentation itself:
+
+- Flutterwave now publishes a **v3 OpenAPI document** at
+  `developer.flutterwave.com/api/v3/openapi.json` (74 paths). It is a better
+  source to pin than prose for the next re-check. No v4 equivalent is served.
+- `POST /v3/payments` is absent from that document but still documented on the
+  Checkout (Flutterwave Standard) guide, so it stays. **`GET /v3/customers` is
+  in neither the document nor the current guides** (the customer pages are
+  v4's). Whether it was removed or was never a v3 endpoint cannot be told from
+  what is published now, so paybox keeps serving it and flags it here.
+
 ## Endpoints
 
 | Endpoint | Status | Notes |

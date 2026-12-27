@@ -77,6 +77,11 @@ function payload(overrides: Record<string, unknown> = {}): Record<string, unknow
     success_redirect_url: 'https://merchant.example/ok',
     fail_redirect_url: 'https://merchant.example/no',
     payment_option_code: 'SAFKE',
+    customer_email: 'john@example.com',
+    due_date: '2026-12-31 23:59:59',
+    invoice_number: 'INV-0001',
+    request_description: 'Order 0001',
+    is_offline: false,
     ...overrides,
   };
 }

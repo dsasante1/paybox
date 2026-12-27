@@ -32,7 +32,7 @@ reaches a payment network, and it refuses live API keys.
 | Flutterwave v4 | `/flutterwave/v4` | 11 | **Partial** — [what works](docs/flutterwave.md) |
 | Kora | `/kora` | 33 | **Partial** — [what works](docs/kora.md) |
 | Quid Payments | `/quiddpay` | 61 | **Partial** — [what works](docs/quiddpay.md) |
-| Tingg | `/tingg` | 11 | **Partial** — [what works](docs/tingg.md) |
+| Tingg | `/tingg` | 12 | **Partial** — [what works](docs/tingg.md) |
 | WeWire | `/wewire` | 46 | **Partial** — [what works](docs/wewire.md) |
 | Wise | `/wise` | 46 | **Partial** — [what works](docs/wise.md) |
 | Bachs | `/bachs` | 139 | **Partial** — [what works](docs/bachs.md) |
