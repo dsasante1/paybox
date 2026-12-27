@@ -158,16 +158,51 @@ export const addAccountSchema = accountDetailsSchema;
 
 /* ---------------------------- sub-customers ---------------------------- */
 
-export const createSubCustomerSchema = z.object({
-  type: z.enum(['INDIVIDUAL', 'BUSINESS']).default('INDIVIDUAL'),
-  name: z.string().min(1),
-  email: z.string().email(),
-  phone: z.string().optional(),
-  country: z.string().length(3).toUpperCase(),
-  // Occupation codes are a published reference table; paybox stores whatever
-  // is sent rather than validating against a list it would have to vendor.
-  occupationCode: z.string().optional(),
-  metadata: z.record(z.string(), z.unknown()).optional(),
+/**
+ * `CreateSubCustomerDto`.
+ *
+ * Re-verified against docs.wewire.com (llms-full.txt, read 2026-12-04). The
+ * sub-customer API was reshaped after 2026-08-29: a single `name` became
+ * `firstName`/`lastName` for an individual and `businessName` (with a
+ * `businessType`) for a business, and `purpose` is always required. Each
+ * conditional is enforced the way the published table states it.
+ */
+export const createSubCustomerSchema = z
+  .object({
+    type: z.enum(['INDIVIDUAL', 'BUSINESS']),
+    email: z.string().email(),
+    country: z.string().length(3).toUpperCase(),
+    purpose: z.array(z.enum(['PAYOUT', 'COLLECTION'])).min(1),
+    firstName: z.string().min(1).optional(),
+    lastName: z.string().min(1).optional(),
+    businessName: z.string().min(1).optional(),
+    businessType: z.enum(['SOLE_PROPRIETORSHIP', 'GENERAL_BUSINESS']).optional(),
+    referenceId: z.string().min(1).optional(),
+  })
+  .superRefine((body, ctx) => {
+    const need = (field: keyof typeof body, when: string) => {
+      if (body[field] === undefined) {
+        ctx.addIssue({ code: 'custom', path: [field], message: `${field} is required ${when}.` });
+      }
+    };
+    if (body.type === 'INDIVIDUAL') {
+      need('firstName', 'if type is INDIVIDUAL');
+      need('lastName', 'if type is INDIVIDUAL');
+    } else {
+      need('businessName', 'if type is BUSINESS');
+      need('businessType', 'when type is BUSINESS');
+    }
+  });
+
+/** `GET /v1/subcustomers` -- every filter the reference lists. */
+export const subCustomerListSchema = listQuerySchema.extend({
+  status: z.enum(['ACTIVE', 'ARCHIVED']).optional(),
+  // "Comma-separated onboarding statuses (e.g., 'IN_REVIEW,APPROVED')".
+  onboardingStatus: z.string().optional(),
+  type: z.enum(['INDIVIDUAL', 'BUSINESS']).optional(),
+  country: z.string().optional(),
+  purpose: z.enum(['PAYOUT', 'COLLECTION']).optional(),
+  email: z.string().optional(),
 });
 
 /* -------------------------------- rates -------------------------------- */

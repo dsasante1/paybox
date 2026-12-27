@@ -337,18 +337,44 @@ export function serializeBeneficiaryAccount(account: TransferRecipient): Record<
  * the ledger's owner column already separates one sub-customer's money from
  * another's.
  */
+/** The business every sub-customer belongs to: the one local account. */
+export const LOCAL_BUSINESS_ID = 'paybox-local-business';
+
+/**
+ * `SubCustomerEntity` (llms-full.txt, read 2026-12-04; onboarding re-read
+ * 2026-12-26).
+ *
+ * WeWire creates a sub-customer at `onboardingStatus: DRAFT` and moves it on
+ * through KYC, and so does paybox (onboarding.ts), unless
+ * `providers.wewire.autoApproveSubCustomers` approves it at creation. A row
+ * written before onboarding existed carries no status and was approved at
+ * creation, so it still reads `APPROVED`. `enhancedKycStatus` is "Always
+ * NOT_STARTED for business subcustomers", as published.
+ */
 export function serializeSubCustomer(subaccount: Subaccount): Record<string, unknown> {
+  const type = (subaccount.metadata.wewire_type as string | undefined) ?? 'INDIVIDUAL';
+  const purpose = subaccount.metadata.wewire_purpose;
+  const referenceId = subaccount.metadata.wewire_reference_id;
   return {
     id: subaccount.id,
-    type: (subaccount.metadata.wewire_type as string | undefined) ?? 'INDIVIDUAL',
     name: subaccount.businessName,
     email: subaccount.primaryContactEmail,
-    phone: subaccount.primaryContactPhone,
     country: subaccount.countryCode,
-    // WeWire's documented KYC states. paybox starts a sub-customer at
-    // APPROVED unless the caller asks otherwise; docs/wewire.md says so.
-    kycStatus: (subaccount.metadata.wewire_kyc_status as string | undefined) ?? 'APPROVED',
     status: subaccount.active ? 'ACTIVE' : 'ARCHIVED',
+    type,
+    // Rows written before the reshape carry no purpose; both is what such a
+    // sub-customer could be used for.
+    purpose: Array.isArray(purpose) ? purpose : ['PAYOUT', 'COLLECTION'],
+    onboardingStatus:
+      (subaccount.metadata.wewire_onboarding_status as string | undefined) ??
+      (subaccount.metadata.wewire_kyc_status as string | undefined) ??
+      'APPROVED',
+    enhancedKycStatus:
+      type === 'BUSINESS'
+        ? 'NOT_STARTED'
+        : ((subaccount.metadata.wewire_enhanced_kyc_status as string | undefined) ?? 'APPROVED'),
+    businessId: LOCAL_BUSINESS_ID,
+    ...(typeof referenceId === 'string' ? { referenceId } : {}),
     createdAt: subaccount.createdAt,
     updatedAt: subaccount.updatedAt,
   };
@@ -437,7 +463,7 @@ export function serializeWebhookTransaction(input: {
     purpose: input.purpose,
     // A single-tenant emulator has one business; a stable literal is more
     // honest than a random UUID that means nothing.
-    businessId: 'paybox-local-business',
+    businessId: LOCAL_BUSINESS_ID,
     ...(input.senderInfo ? { senderInfo: input.senderInfo } : {}),
     subCustomerId: input.subCustomerId,
     createdAt: input.createdAt,

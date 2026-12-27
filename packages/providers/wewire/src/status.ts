@@ -115,6 +115,7 @@ export type WewireEntryType = 'DEBIT' | 'CREDIT';
  */
 export type WewireChannel =
   | 'AUTOMATED_PAYOUT'
+  | 'AUTOMATED_DEPOSIT'
   | 'COLLECTION'
   | 'CONVERSION'
   | 'REVERSAL';
