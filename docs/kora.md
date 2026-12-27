@@ -115,7 +115,14 @@ account originates with the payer's bank. Neither is an emulator invention.
 ## Safety
 
 No live key is ever accepted: `sk_live_…` and `pk_live_…` are refused with HTTP
-403 and that is not configurable. Card numbers are masked to a BIN and a last
+403 and that is not configurable.
+
+Every API call takes the **secret** key (`Authorization: Bearer sk_test_…`), as
+in Kora's card guide. A test public key (`pk_test_…`) is for Kora's client-side
+checkout and is refused with `401`, so a server that sends the wrong key fails
+here rather than in production. Kora documents no error for this case; the
+message is paybox's. `PAYBOX_ALLOW_ANY_KEY=1` lifts it, as it lifts the
+`sk_test_` prefix check. Card numbers are masked to a BIN and a last
 four at the API boundary and the PAN is discarded; the CVV is never read into
 the domain model at all. Every account number the emulator mints is synthetic
 and belongs to no bank (spec §29).

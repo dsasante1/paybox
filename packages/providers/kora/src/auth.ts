@@ -11,8 +11,17 @@ import { PayboxError } from '@paybox/shared';
  * never makes an outbound call, so a live key could not move money -- but it
  * could be logged, persisted or committed, and that is reason enough.
  */
-const TEST_KEY = /^(sk|pk)_test_/;
+const TEST_KEY = /^sk_test_/;
 const LIVE_KEY = /^(sk|pk)_live_/;
+/**
+ * A public key is for Kora's client-side checkout only ("non-sensitive
+ * identifiers that can be used on the client-side", developers.korapay.com/
+ * docs/api-keys, read 2026-12-27); every server call in Kora's card guide
+ * sends `Authorization: Bearer YOUR_KORAPAY_SECRET_KEY` (docs/accepting-card-
+ * payments-with-apis, updated 2026-12-04). Kora documents no error for the
+ * wrong key, so the message below is paybox's.
+ */
+const PUBLIC_TEST_KEY = /^pk_test_/;
 
 export interface KoraAuthOptions {
   allowAnyKey?: boolean;
@@ -40,6 +49,14 @@ export function assertKoraCredentials(
       'That looks like a live Kora secret key. paybox refuses live credentials — ' +
         'use a test key (sk_test_...). Rotate this key if it is real.',
       { details: { hint: 'Set PAYBOX_ALLOW_ANY_KEY=1 only if you are certain it is not real.' } },
+    );
+  }
+
+  if (!options.allowAnyKey && PUBLIC_TEST_KEY.test(key)) {
+    throw new PayboxError(
+      'authentication_failed',
+      'That is a public key (pk_test_...). Kora API calls are made from your server with the ' +
+        'secret key (sk_test_...); the public key is for the client-side checkout only.',
     );
   }
 

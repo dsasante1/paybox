@@ -109,6 +109,17 @@ describe('credentials', () => {
     expect(response.statusCode).toBe(403);
     expect(response.json().message).toContain('refuses live credentials');
   });
+
+  it('refuses the test public key on a server call, which takes the secret key', async () => {
+    const response = await app.inject({
+      method: 'POST',
+      url: `${API}/charges/card`,
+      headers: { authorization: `Bearer ${context.koraKeys.publicKey}`, 'content-type': 'application/json' },
+      payload: { charge_data: 'x' },
+    });
+    expect(response.statusCode).toBe(401);
+    expect(response.json().message).toContain('public key');
+  });
 });
 
 describe('card charges', () => {
