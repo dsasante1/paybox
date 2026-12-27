@@ -19,7 +19,10 @@ import { bachsDisputeStatus, BACHS_DISPUTE_STATUSES } from './status.js';
 import {
   assertScope,
   attachmentDisposition,
+  COMPLIANCE_FILE_MAX_BYTES,
+  detectMimeType,
   DISPUTE_DOCUMENT_MAX_BYTES,
+  fieldError,
   disputeDocumentType,
   isInlineType,
   readMultipartFile,
@@ -219,6 +222,36 @@ export function registerDisputeRoutes(fastify: FastifyInstance, ctx: RouteContex
     await state.uploads.put(upload);
     return upload;
   }
+
+  /**
+   * `POST /v1/files` -- a compliance file (identity document or company
+   * filing), read 2026-12-04. "JPEG, PNG and PDF are accepted, up to 10 MB",
+   * judged by the bytes. It belongs to `X-Account-Id`'s account, or to the
+   * platform, and "The response has no download URL. Identity documents are
+   * never readable through the API", so it is stored private. Attach it with
+   * the existing account and person document routes.
+   */
+  fastify.post('/v1/files', async (request, reply) => {
+    const actor = await ctx.actor(request);
+    const file = await readMultipartFile(request, COMPLIANCE_FILE_MAX_BYTES);
+    const purpose = file.fields.purpose;
+    if (purpose !== 'identity_document' && purpose !== 'account_requirement') {
+      throw fieldError('purpose', 'purpose must be identity_document or account_requirement.', purpose === undefined);
+    }
+    const mimeType = detectMimeType(file.bytes);
+    if (mimeType !== 'image/jpeg' && mimeType !== 'image/png' && mimeType !== 'application/pdf') {
+      throw fieldError('file', 'Compliance files must be JPEG, PNG or PDF.');
+    }
+    const upload = await store({ ...file, mimeType, scope: purpose, private: true, owner: actor });
+    return reply.status(201).send({
+      id: upload.id,
+      purpose,
+      file_name: upload.fileName,
+      mime_type: upload.mimeType,
+      size: upload.sizeBytes,
+      created_at: upload.createdAt,
+    });
+  });
 
   fastify.post('/v1/disputes/uploads', async (request, reply) => {
     const actor = await ctx.actor(request);

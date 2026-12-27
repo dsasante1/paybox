@@ -120,6 +120,13 @@ const CODES = {
   // connect/split-payments; neither is in the error reference.
   INVALID_PLATFORM_FEE: [400, null],
   CONTRADICTORY_CHARGE_TYPE: [400, null],
+  // connect/seller-dashboard and the accounts operations (read 2026-12-04).
+  login_links_need_light: [400, null],
+  dashboard_invite_needs_full: [400, null],
+  dashboard_invite_conflict: [409, null],
+  dashboard_cannot_be_lowered: [400, null],
+  // connect/guides/remove-an-account: a deletion still blocked by obligations.
+  ACCOUNT_CLOSURE_BLOCKED: [409, null],
 } as const satisfies Record<string, readonly [number, string | null]>;
 
 export type BachsErrorCode = keyof typeof CODES;

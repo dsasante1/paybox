@@ -193,7 +193,8 @@ Refunds raised through a *provider* endpoint (`POST /paystack/refund`,
 - `GET /api/subscriptions/:id` → `{ subscription, plan, invoices }` — the
   billing history, one invoice per period, each stamped at its period start.
 - `POST /api/subscriptions/:id/disable` with `{ "status": "non_renewing" }`
-  (default) or any legal target such as `cancelled`.
+  (default), `cancelled` or `paused`. Any other status is a `400`; the move
+  must also be legal from where the subscription is (`409` otherwise).
 - `GET /api/invoices`
 
 Plans and subscriptions are *created* through the provider APIs

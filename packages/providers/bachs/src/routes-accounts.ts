@@ -9,12 +9,14 @@ import {
   PERSONA_CAPABILITIES,
   PRODUCT_CATEGORIES,
   requirementsOf,
+  isLowering,
   serializeAccount,
   serializePerson,
   type CapabilityRequest,
   type Requirement,
 } from './accounts.js';
 import { fail } from './errors.js';
+import { COMPLIANCE_PURPOSES } from './uploads.js';
 import { notFound, readPage } from './http.js';
 import { alnumId, derivedId, hexId } from './ids.js';
 import { withLock } from './locks.js';
@@ -62,6 +64,19 @@ const configurationSchema = z.record(
 );
 
 /** `CreateConnectedAccountRequest`. Unknown fields are "silently defaulted", not refused. */
+/**
+ * `dashboard_features`: four switches; `view_payments` "You cannot turn it off
+ * or send it" (connect/seller-dashboard, read 2026-12-04).
+ */
+const dashboardFeaturesSchema = z
+  .object({
+    payout_schedule: z.boolean().optional(),
+    manual_payouts: z.boolean().optional(),
+    change_payout_destination: z.boolean().optional(),
+    refunds: z.boolean().optional(),
+  })
+  .strict();
+
 const createAccountSchema = z.object({
   contact_email: z.email().transform((value) => value.trim().toLowerCase()),
   display_name: z.string().max(255).nullable().optional(),
@@ -71,6 +86,8 @@ const createAccountSchema = z.object({
   entity_type: z.enum(['company', 'individual']).nullable().optional(),
   configuration: configurationSchema.nullable().optional(),
   responsibilities: z.object({ fees: z.object({ collector: z.enum(['platform', 'bachs']) }) }).nullable().optional(),
+  dashboard: z.enum(['none', 'light', 'full']).optional(),
+  dashboard_features: dashboardFeaturesSchema.optional(),
 });
 
 /** `UpdateAccountRequest`. */
@@ -80,7 +97,14 @@ const updateAccountSchema = z.object({
   contact_email: z.email().optional(),
   fields: z.record(z.string(), z.unknown()).optional(),
   balance_currencies: z.record(z.string(), z.boolean()).nullable().optional(),
+  dashboard: z.enum(['none', 'light', 'full']).optional(),
+  dashboard_features: dashboardFeaturesSchema.optional(),
 });
+
+/** `DeleteConnectedAccountRequest`. */
+const deleteAccountSchema = z
+  .object({ confirm_name: z.string().optional(), reason: z.string().max(500).optional() })
+  .optional();
 
 const relationshipSchema = z
   .object({
@@ -349,6 +373,11 @@ export function registerAccountRoutes(fastify: FastifyInstance, ctx: RouteContex
       balanceCurrencies: [],
       values: {},
       isActive: true,
+      dashboard: body.dashboard ?? 'none',
+      dashboardFeatures: body.dashboard_features ?? {},
+      dashboardAccess: 'not_invited',
+      closedAt: null,
+      closedReason: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -432,6 +461,22 @@ export function registerAccountRoutes(fastify: FastifyInstance, ctx: RouteContex
       if (body.display_name !== undefined) account = { ...account, displayName: body.display_name };
       if (body.contact_email !== undefined) account = { ...account, contactEmail: body.contact_email.trim().toLowerCase() };
       if (body.balance_currencies) account = { ...account, balanceCurrencies: balanceCurrencies(account, body.balance_currencies) };
+      if (body.dashboard !== undefined) {
+        // "Lowering it fails with 400 dashboard_cannot_be_lowered. Sending the
+        // current mode changes nothing."
+        if (isLowering(account.dashboard, body.dashboard)) {
+          throw fail(
+            'validation_failed',
+            'dashboard_cannot_be_lowered',
+            `The dashboard mode is \`${account.dashboard ?? 'none'}\` and cannot be lowered to \`${body.dashboard}\`.`,
+          );
+        }
+        account = { ...account, dashboard: body.dashboard };
+      }
+      if (body.dashboard_features) {
+        // "Send only the switches you want to change. The rest keep their value."
+        account = { ...account, dashboardFeatures: { ...account.dashboardFeatures, ...body.dashboard_features } };
+      }
       account = await save(account);
 
       if (body.fields) {
@@ -816,10 +861,32 @@ export function registerAccountRoutes(fastify: FastifyInstance, ctx: RouteContex
   /* -------------------------------- documents -------------------------------- */
 
   /** An upload the platform or the account itself made, attached to this account. */
-  async function attachUpload(account: StoredAccount, uploadId: string) {
+  async function attachUpload(
+    account: StoredAccount,
+    uploadId: string,
+    fits: 'identity_document' | 'account_requirement',
+  ) {
     const upload = await state.uploads.get(uploadId);
     if (!upload || (upload.account !== undefined && upload.account !== account.id)) {
       throw fail('validation_failed', 'INVALID_UPLOAD_REFERENCE', `file: upload \`${uploadId}\` was not found.`);
+    }
+    // A compliance file (`POST /v1/files`) "uploaded without [X-Account-Id]
+    // belongs to your platform account and cannot be attached to a connected
+    // account".
+    if ((COMPLIANCE_PURPOSES as readonly string[]).includes(upload.scope) && upload.account !== account.id) {
+      throw fail(
+        'validation_failed',
+        'INVALID_UPLOAD_REFERENCE',
+        `file: \`${uploadId}\` was uploaded for another account. Upload it with X-Account-Id: ${account.id}.`,
+      );
+    }
+    // "A file can only be attached where its purpose fits."
+    if ((COMPLIANCE_PURPOSES as readonly string[]).includes(upload.scope) && upload.scope !== fits) {
+      throw fail(
+        'validation_failed',
+        'INVALID_UPLOAD_REFERENCE',
+        `file: \`${uploadId}\` has purpose ${upload.scope}; this document needs ${fits}.`,
+      );
     }
     if (upload.linkedResourceId !== null && upload.linkedResourceId !== account.id) {
       throw fail(
@@ -846,7 +913,7 @@ export function registerAccountRoutes(fastify: FastifyInstance, ctx: RouteContex
       }
       return withLock(`account:${account.id}`, async () => {
         const person = await loadPerson(account, request.params.person_id);
-        const upload = await attachUpload(account, body.file);
+        const upload = await attachUpload(account, body.file, 'identity_document');
         const before = await outstandingOf(account);
         const document: StoredAccountDocument = {
           seq: await state.nextSeq(),
@@ -885,7 +952,7 @@ export function registerAccountRoutes(fastify: FastifyInstance, ctx: RouteContex
     const account = await loadAccount(actor, request.params.account_id);
     const body = documentSchema.parse(request.body);
     return withLock(`account:${account.id}`, async () => {
-      const upload = await attachUpload(account, body.file);
+      const upload = await attachUpload(account, body.file, 'account_requirement');
       const before = await outstandingOf(account);
       const document: StoredAccountDocument = {
         seq: await state.nextSeq(),
@@ -994,6 +1061,216 @@ export function registerAccountRoutes(fastify: FastifyInstance, ctx: RouteContex
   function usable(link: StoredAccountLink): boolean {
     return link.usedAt === null && link.supersededAt === null && clock.now() < Date.parse(link.expiresAt);
   }
+
+  /* ------------------------------ seller access ------------------------------ */
+
+  const LOGIN_LINK_TTL_MS = 5 * 60_000;
+  const loginKey = (token: string) => `login-link:${token}`;
+
+  /**
+   * A single-use link to an account's `light` dashboard, good for five
+   * minutes (connect/seller-dashboard). paybox has no seller dashboard, so the
+   * link opens a page of its own that says which account it would open.
+   */
+  fastify.post<{ Params: { account_id: string } }>(
+    '/v1/accounts/:account_id/login_links',
+    async (request, reply) => {
+      const actor = await ctx.actor(request);
+      const account = await loadAccount(actor, request.params.account_id);
+      if ((account.dashboard ?? 'none') !== 'light') {
+        throw fail(
+          'validation_failed',
+          'login_links_need_light',
+          'Login links are only available for accounts in the light dashboard mode',
+        );
+      }
+      const token = `ll_${ids.token(16)}`;
+      const expiresAt = new Date(clock.now() + LOGIN_LINK_TTL_MS).toISOString();
+      await storage.providerState.put(
+        PROVIDER,
+        loginKey(token),
+        JSON.stringify({ account: account.id, expiresAt, usedAt: null }),
+        clock.nowISO(),
+      );
+      return reply.send({
+        url: `${ctx.baseUrl}${ctx.basePath}/connect/login/${token}`,
+        expires_at: expiresAt,
+      });
+    },
+  );
+
+  /** "It works once." Emulator-only: Bachs' own is connect.bachs.io/login/{token}. */
+  fastify.get<{ Params: { token: string } }>('/connect/login/:token', async (request, reply) => {
+    const raw = await storage.providerState.get(PROVIDER, loginKey(request.params.token));
+    const link = raw ? (JSON.parse(raw) as { account: string; expiresAt: string; usedAt: string | null }) : null;
+    if (!link || link.usedAt !== null || clock.nowISO() >= link.expiresAt) {
+      return reply.status(410).type('text/html').send(page('This login link has expired or was already used.', ''));
+    }
+    await storage.providerState.put(
+      PROVIDER,
+      loginKey(request.params.token),
+      JSON.stringify({ ...link, usedAt: clock.nowISO() }),
+      clock.nowISO(),
+    );
+    const account = await state.accounts.get(link.account);
+    return reply
+      .type('text/html')
+      .send(
+        page(
+          `Dashboard for ${escapeHtml(account?.displayName ?? link.account)}`,
+          '<p>Bachs would email a six-digit code here, then open the light dashboard. paybox has no seller dashboard; the link was valid and is now used.</p>',
+        ),
+      );
+  });
+
+  /**
+   * Invite the person behind a `full` account to the Bachs dashboard, or send
+   * their open invite again. "Invites are not sent in the sandbox", and
+   * paybox sends no mail, but the access reads `invited` from here on.
+   */
+  fastify.post<{ Params: { account_id: string } }>(
+    '/v1/accounts/:account_id/dashboard_invite',
+    async (request, reply) => {
+      const actor = await ctx.actor(request);
+      const found = await loadAccount(actor, request.params.account_id);
+      if ((found.dashboard ?? 'none') !== 'full') {
+        throw fail(
+          'validation_failed',
+          'dashboard_invite_needs_full',
+          'Dashboard invites are only available for accounts in the full dashboard mode',
+        );
+      }
+      return withLock(`account:${found.id}`, async () => {
+        const account = (await state.accounts.get(found.id))!;
+        const access = account.dashboardAccess === 'active' ? 'active' : 'invited';
+        if (account.dashboardAccess !== access) await save({ ...account, dashboardAccess: access });
+        return reply.send({ dashboard: 'full', dashboard_access: access });
+      });
+    },
+  );
+
+  /**
+   * What still stops an account from closing. Bachs lists "Nonzero balances,
+   * unfinished payouts or refunds, open disputes or holds, settlements,
+   * renewing subscriptions and payable invoices" and publishes one `kind`,
+   * `withdrawal_in_progress`; the other kind names are paybox's.
+   */
+  async function closureBlockers(account: StoredAccount): Promise<Array<{ kind: string; detail: string }>> {
+    const pot = account.engineId;
+    const blockers: Array<{ kind: string; detail: string }> = [];
+    for (const currency of await storage.ledger.currencies(PROVIDER, pot)) {
+      const net = await storage.ledger.net(PROVIDER, currency, pot);
+      if (net !== 0) blockers.push({ kind: 'balance', detail: `${currency} balance is not zero.` });
+    }
+    const transfers = (await storage.transfers.list({ limit: 500 })).items.filter(
+      (transfer) =>
+        transfer.provider === PROVIDER &&
+        transfer.sourceSubaccountId === pot &&
+        (transfer.status === 'pending' || transfer.status === 'processing'),
+    );
+    if (transfers.length > 0) {
+      blockers.push({
+        kind: 'withdrawal_in_progress',
+        detail: `${transfers.length} withdrawal${transfers.length === 1 ? '' : 's'} not finished yet.`,
+      });
+    }
+    const payments = (await storage.payments.list({ provider: PROVIDER, limit: 500 })).items.filter(
+      (payment) => payment.subaccountId === pot && payment.settlementMode === 'direct',
+    );
+    let refunds = 0;
+    let disputes = 0;
+    for (const payment of payments) {
+      refunds += (await storage.refunds.listByPayment(payment.id)).filter(
+        (refund) => refund.status === 'pending' || refund.status === 'processing',
+      ).length;
+      disputes += (await storage.disputes.listByPayment(payment.id)).filter(
+        (dispute) => dispute.status !== 'resolved',
+      ).length;
+    }
+    if (refunds > 0) blockers.push({ kind: 'refund_in_progress', detail: `${refunds} refund(s) not finished yet.` });
+    if (disputes > 0) blockers.push({ kind: 'open_dispute', detail: `${disputes} dispute(s) still open.` });
+    const customers = (await storage.customers.list({ provider: PROVIDER, limit: 500 })).items.filter(
+      (customer) => customer.subaccountId === pot,
+    );
+    let renewing = 0;
+    for (const customer of customers) {
+      renewing += (await storage.subscriptions.listByCustomer(customer.id)).filter((subscription) =>
+        ['trialing', 'active', 'attention', 'non_renewing'].includes(subscription.status),
+      ).length;
+    }
+    if (renewing > 0) {
+      blockers.push({ kind: 'active_subscription', detail: `${renewing} subscription(s) still renewing.` });
+    }
+    return blockers;
+  }
+
+  /**
+   * Only "an account owned directly by your platform": an account acting as
+   * itself, or a business connected through an app, cannot close one.
+   */
+  async function ownedAccount(request: Parameters<RouteContext['actor']>[0], id: string): Promise<StoredAccount> {
+    const actor = await ctx.actor(request);
+    const account = actor.account ? null : await state.accounts.get(id);
+    if (!account || account.parent !== platformId) throw notFound('Account');
+    return account;
+  }
+
+  fastify.get<{ Params: { account_id: string } }>(
+    '/v1/accounts/:account_id/closure-check',
+    async (request, reply) => {
+      const account = await ownedAccount(request, request.params.account_id);
+      const blockers = account.closedAt ? [] : await closureBlockers(account);
+      return reply.send({
+        organization_id: account.id,
+        can_close: !account.closedAt && blockers.length === 0,
+        closed_at: account.closedAt ?? null,
+        blockers,
+      });
+    },
+  );
+
+  /**
+   * Soft deletion. "Returns 200 with the closure, including on retries; a
+   * blocked deletion returns 409 without partial closure." Records stay;
+   * access stops (actor.ts refuses a closed account).
+   */
+  fastify.delete<{ Params: { account_id: string } }>('/v1/accounts/:account_id', async (request, reply) => {
+    const found = await ownedAccount(request, request.params.account_id);
+    const body = deleteAccountSchema.parse(request.body ?? undefined) ?? {};
+    return withLock(`account:${found.id}`, async () => {
+      const account = (await state.accounts.get(found.id))!;
+      const closure = (closedAt: string, reason: string | null) => ({
+        organization_id: account.id,
+        closed_at: closedAt,
+        reason,
+        confirmation_email_sent: false,
+        personal_data_erasure_scheduled: false,
+      });
+      if (account.closedAt) return reply.send(closure(account.closedAt, account.closedReason ?? null));
+      // "Send the exact account name when you include confirm_name. For an
+      // unnamed account, use its account ID."
+      if (body.confirm_name !== undefined && body.confirm_name !== (account.displayName ?? account.id)) {
+        throw fail('validation_failed', 'VALIDATION_ERROR', 'confirm_name does not match the account name.');
+      }
+      const blockers = await closureBlockers(account);
+      if (blockers.length > 0) {
+        throw fail(
+          'invalid_state_transition',
+          'ACCOUNT_CLOSURE_BLOCKED',
+          'Outstanding balances or obligations stop this account from closing.',
+          { blockers },
+        );
+      }
+      const closedAt = clock.nowISO();
+      await save({
+        ...account,
+        isActive: false,
+        closedAt,
+        closedReason: body.reason ?? null,
+      });
+      return reply.send(closure(closedAt, body.reason ?? null));
+    });
+  });
 
   /* ----------------------------- hosted onboarding ---------------------------- */
 

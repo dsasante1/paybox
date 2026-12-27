@@ -37,7 +37,8 @@ export async function resolveActor(
   if (header === undefined) return platformActor(platformId);
   const id = String(header).trim();
   const account = id ? await state.accounts.get(id) : null;
-  if (!account || account.parent !== platformId) {
+  // A closed account keeps its records, but "access and new activity stop".
+  if (!account || account.parent !== platformId || account.closedAt) {
     throw fail(
       'authentication_failed',
       'FORBIDDEN',

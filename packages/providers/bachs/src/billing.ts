@@ -66,6 +66,8 @@ const PROVIDER = 'bachs' as const;
 
 export const BACHS_SUBSCRIPTION_RENEW_JOB = 'bachs.subscription.renew';
 export const BACHS_SUBSCRIPTION_RETRY_JOB = 'bachs.subscription.retry';
+/** How far a recovery attempt due while the subscription is paused is put off. */
+const PAUSED_RETRY_DEFER_MS = 24 * 60 * 60 * 1000;
 
 /**
  * "Retry 1: 1 day after the first failure. Retry 2: 3 days after retry 1.
@@ -509,7 +511,13 @@ export class BachsBilling {
 
     // Recovering: no new invoice while one is still owed. Billing resumes at
     // the next boundary (docs/bachs.md records this; Bachs does not say).
-    if (core.status === 'attention') {
+    // Paused reads the same way: `paused` is in Bachs' enum but Bachs never
+    // describes it, and paybox's generic tooling (the control API) can set it
+    // on a Bachs subscription, so a paused period passes unbilled and a
+    // resume picks up at the next boundary.
+    // `owing` too: a subscription resumed (paused -> active) with an invoice
+    // still owed reads past_due, and must not be billed again on top of it.
+    if (core.status === 'attention' || core.status === 'paused' || stored.owing) {
       const next = periodBoundary(stored.anchor, stored.cycle, stored.cycles + 1);
       // The period moves on, unbilled, so a plan change after recovery is
       // prorated against the period actually running.
@@ -573,6 +581,26 @@ export class BachsBilling {
     if (!loaded) return;
     const { core } = loaded;
     if (core.status === 'cancelled' || core.status === 'completed') return;
+    // No card is charged while paused, but the attempt is not used up: it is
+    // put off a day at a time, so recovery carries on where it stopped once
+    // the subscription is resumed (docs/bachs.md; paybox's rule, Bachs does
+    // not describe pausing).
+    // The ladder's anchor moves with it, so the later attempts keep their
+    // spacing after a resume instead of all falling due at once.
+    if (core.status === 'paused') {
+      await this.#enqueue(
+        BACHS_SUBSCRIPTION_RETRY_JOB,
+        subscriptionId,
+        new Date(this.#clock.now() + PAUSED_RETRY_DEFER_MS).toISOString(),
+        {
+          subscriptionId,
+          invoiceId: invoiceEngineId,
+          retry,
+          firstFailedAt: new Date(Date.parse(firstFailedAt) + PAUSED_RETRY_DEFER_MS).toISOString(),
+        },
+      );
+      return;
+    }
     const invoice = await this.#storage.invoices.byId(invoiceEngineId);
     const record = await this.state.invoices.get(invoiceEngineId);
     if (!invoice || !record) return;
@@ -678,7 +706,14 @@ export class BachsBilling {
         updatedAt: now,
       });
     }
-    if (current.core.status !== 'attention' && current.core.status !== 'cancelled' && current.core.status !== 'completed') {
+    // A paused subscription stays paused: `paused -> attention` is not in the
+    // state machine, and the invoice is owed either way (`owing` above).
+    if (
+      current.core.status !== 'attention' &&
+      current.core.status !== 'cancelled' &&
+      current.core.status !== 'completed' &&
+      current.core.status !== 'paused'
+    ) {
       if (current.core.status === 'non_renewing') {
         await this.#engine.transitionSubscription(current.core.id, 'active', {
           nextPaymentDate: current.core.nextPaymentDate,
@@ -1018,7 +1053,9 @@ export class BachsBilling {
       await this.#updated(next, core, async (tx) => {
         await tx.subscriptions.update(core.id, { authorizationId: method.engineId, updatedAt: this.#clock.nowISO() });
       });
-      if (core.status === 'attention') await this.#retryNow(next);
+      // Owed, by either route to it (attention, or resumed from a pause with
+      // the invoice still unpaid). Never while paused: no card is charged then.
+      if (core.status === 'attention' || (stored.owing && core.status !== 'paused')) await this.#retryNow(next);
     });
   }
 
@@ -1098,7 +1135,9 @@ export class BachsBilling {
       // Prorating a period that was never paid for would credit time the
       // customer did not buy. Bachs does not say; paybox refuses until the
       // subscription has recovered (docs/bachs.md).
-      if (status === 'past_due' || status === 'unpaid') {
+      // Paused too: a proration would charge the card while no card is to be
+      // charged (paybox's rule, docs/bachs.md).
+      if (status === 'past_due' || status === 'unpaid' || status === 'paused') {
         throw fail(
           'validation_failed',
           'SUBSCRIPTION_NOT_MODIFIABLE',
