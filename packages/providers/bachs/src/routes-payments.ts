@@ -19,7 +19,7 @@ import {
   serializePaymentListItem,
   serializeRefund,
 } from './serializers.js';
-import type { StoredRefund } from './state.js';
+import { bachsState, type StoredRefund } from './state.js';
 import { convertMinor } from './rates.js';
 import { settlementCurrency } from './treasury.js';
 import { paymentStatusOf, toBachsRefundStatus } from './status.js';
@@ -199,8 +199,11 @@ export function registerPaymentRoutes(fastify: FastifyInstance, ctx: RouteContex
           throw fail('balance_insufficient', 'BAD_REQUEST', 'Insufficient balance to refund');
         }
 
-        // The Bachs record goes first: refund.created is published from inside
-        // the engine call and must already be able to find it.
+        // The refund, its hold, the Bachs record and its indexes, the
+        // idempotency marker and the settlement job commit as one, inside the
+        // engine's transaction: a crash cannot leave a refund with no hold (a
+        // payout could spend the money), no record, or nothing to settle it.
+        // refund.created is published after commit, so it finds the record.
         const now = clock.nowISO();
         const draft: StoredRefund = {
           id: refundId(ids),
@@ -215,57 +218,56 @@ export function registerPaymentRoutes(fastify: FastifyInstance, ctx: RouteContex
           simulatedOutcome: body.simulated_outcome ?? 'success',
           createdAt: now,
         };
-        await state.refunds.put(draft);
-        let refund: Refund;
-        try {
-          refund = await engine.createRefund({
-            paymentId: payment.id,
-            amount,
-            reason: draft.reason,
-            metadata: { bachs_refund_id: draft.id },
-          });
-        } catch (error) {
-          // The engine refused after all; leave no half-made record behind.
-          await state.refunds.delete(draft.id);
-          throw error;
-        }
-        await ctx.treasury.holdForRefund({
-          refundId: refund.id,
-          currency: held,
-          amount: convertMinor(amount, payment.currency, held),
-          pot: actor.pot,
+        const refund = await engine.createRefund({
+          paymentId: payment.id,
+          amount,
+          reason: draft.reason,
+          metadata: { bachs_refund_id: draft.id },
+          apply: async (tx, created) => {
+            await ctx.treasury.holdForRefund(
+              {
+                refundId: created.id,
+                currency: held,
+                amount: convertMinor(amount, payment.currency, held),
+                pot: actor.pot,
+              },
+              tx,
+            );
+            const inTx = bachsState(tx, () => clock.nowISO());
+            const stored = { ...draft, engineId: created.id };
+            await inTx.refunds.put(stored);
+            await inTx.refunds.indexEngine(created.id, stored.id);
+            await inTx.refunds.indexReference(stored.reference, stored.id, actor.account?.id ?? null);
+            if (body.idempotency_key) {
+              await tx.providerState.put(
+                PROVIDER,
+                `refund-key:${payment.id}:${body.idempotency_key}`,
+                JSON.stringify({ refundId: stored.id, at: now }),
+                now,
+              );
+            }
+            await tx.jobs.enqueue({
+              id: ids.next('job'),
+              kind: REFUND_SETTLE_JOB,
+              payload: {
+                refundId: created.id,
+                outcome: stored.simulatedOutcome === 'failed' ? 'failed' : 'successful',
+              },
+              status: 'ready',
+              runAt: new Date(clock.now() + REFUND_SETTLE_DELAY_MS).toISOString(),
+              attempt: 0,
+              maxAttempts: 1,
+              leaseExpiresAt: null,
+              lastError: null,
+              groupKey: `refund:${created.id}`,
+              createdAt: now,
+              updatedAt: now,
+            });
+          },
         });
         return { refund, draft, now };
       });
       const stored = { ...draft, engineId: refund.id };
-      await state.refunds.put(stored);
-      await state.refunds.indexEngine(refund.id, stored.id);
-      await state.refunds.indexReference(stored.reference, stored.id, actor.account?.id ?? null);
-      if (body.idempotency_key) {
-        await storage.providerState.put(
-          PROVIDER,
-          `refund-key:${payment.id}:${body.idempotency_key}`,
-          JSON.stringify({ refundId: stored.id, at: now }),
-          now,
-        );
-      }
-      await storage.jobs.enqueue({
-        id: ids.next('job'),
-        kind: REFUND_SETTLE_JOB,
-        payload: {
-          refundId: refund.id,
-          outcome: stored.simulatedOutcome === 'failed' ? 'failed' : 'successful',
-        },
-        status: 'ready',
-        runAt: new Date(clock.now() + REFUND_SETTLE_DELAY_MS).toISOString(),
-        attempt: 0,
-        maxAttempts: 1,
-        leaseExpiresAt: null,
-        lastError: null,
-        groupKey: `refund:${refund.id}`,
-        createdAt: now,
-        updatedAt: now,
-      });
       return reply.status(201).send(serializeRefund(refund, stored));
     }));
   });

@@ -83,6 +83,14 @@ export interface CreateRefundInput {
   metadata?: Metadata;
   /** Refunds are asynchronous at every provider we emulate. */
   status?: RefundStatus;
+  /**
+   * Opt-in: the adapter's own writes, run inside this transaction once the
+   * refund row exists and before `refund.created`, through `tx` (see
+   * `transitionTransfer`). Bachs holds the refunded money, records the refund
+   * and queues its settlement here, so a crash cannot leave a refund with no
+   * hold, no record or nothing to settle it.
+   */
+  apply?: (tx: Storage, refund: Refund) => Promise<void>;
 }
 
 export interface TransitionRefundOptions {
@@ -577,6 +585,8 @@ export class PaymentEngine {
     };
 
     const created = await tx.refunds.insert(refund);
+    // The adapter's own writes, committed with the refund (opt-in).
+    if (input.apply) await input.apply(tx, created);
     const event = await this.#appendEvent(tx, {
       type: 'refund.created',
       provider: created.provider,
@@ -743,6 +753,13 @@ export class PaymentEngine {
      * settled: the failure and reversal paths do not know about it.
      */
     destinationPlatform?: boolean;
+    /**
+     * Opt-in: the adapter's own writes, run inside this transaction once the
+     * transfer row exists and before its event, through `tx` (see
+     * `transitionTransfer`). WeWire queues the payout's settle job here, so
+     * a crash cannot leave a payout reserved with nothing to settle it.
+     */
+    apply?: (tx: Storage, transfer: Transfer) => Promise<void>;
   }): Promise<Transfer> {
     const { result, events } = await this.#storage.transaction((tx) =>
       this.#createTransferIn(tx, input),
@@ -783,6 +800,8 @@ export class PaymentEngine {
       destinationPlatform?: boolean;
       /** Skip the available-balance check, for a share paid out of money credited in the same transaction. */
       checkFunds?: boolean;
+      /** See `createTransfer`. */
+      apply?: (tx: Storage, transfer: Transfer) => Promise<void>;
     },
   ): Promise<{ result: Transfer; events: PayboxEvent[] }> {
     validateAmount(input.amount);
@@ -906,6 +925,8 @@ export class PaymentEngine {
       }
     }
 
+    // The adapter's own writes, committed with the transfer (opt-in).
+    if (input.apply) await input.apply(tx, created);
     const event = await this.#appendEvent(tx, {
       type: `transfer.${status}`,
       provider: created.provider,
@@ -935,6 +956,14 @@ export class PaymentEngine {
        * (spec §30).
        */
       metadata?: Metadata;
+      /**
+       * Opt-in: the adapter's own writes, run inside this transaction after
+       * the move and before its event, through `tx` (never the outer
+       * storage, which would wait on this transaction). Either both commit
+       * or neither does -- what Quid's return reference needs, so a crash
+       * cannot leave money moved with no record that it was.
+       */
+      apply?: (tx: Storage) => Promise<void>;
     } = {},
   ): Promise<Transfer> {
     const { result, events } = await this.#storage.transaction(async (tx) => {
@@ -996,6 +1025,8 @@ export class PaymentEngine {
           }
         }
       }
+      // The adapter's own writes, committed with the move (opt-in).
+      if (options.apply) await options.apply(tx);
       const event = await this.#appendEvent(tx, {
         type: `transfer.${to}`,
         provider: updated.provider,
@@ -1062,7 +1093,11 @@ export class PaymentEngine {
   async reverseTransfer(
     transferId: string,
     amount?: number,
-    options: { returnedByRail?: boolean } = {},
+    options: {
+      returnedByRail?: boolean;
+      /** Opt-in: the adapter's own writes, committed with the reversal (see `transitionTransfer`). */
+      apply?: (tx: Storage) => Promise<void>;
+    } = {},
   ): Promise<Transfer> {
     const { result, events } = await this.#storage.transaction(async (tx) => {
       const transfer = await tx.transfers.byId(transferId);
@@ -1159,6 +1194,8 @@ export class PaymentEngine {
         });
       }
 
+      // The adapter's own writes, committed with the move (opt-in).
+      if (options.apply) await options.apply(tx);
       const event = await this.#appendEvent(tx, {
         type: 'transfer.reversed',
         provider: updated.provider,
@@ -3202,12 +3239,17 @@ export class PaymentEngine {
     return (subaccountId === null ? this.#openingBalance : 0) + net;
   }
 
-  async creditBalance(input: LedgerInput): Promise<LedgerEntry> {
-    return this.#appendLedger('credit', input);
+  /**
+   * `tx` is opt-in: an adapter writing inside a transaction it was handed
+   * (`recordEvent`'s `apply`) passes it, so the entry commits with the rest
+   * of that change. Wise settles an allocation's intents this way.
+   */
+  async creditBalance(input: LedgerInput, tx?: Storage): Promise<LedgerEntry> {
+    return this.#appendLedger('credit', input, tx);
   }
 
-  async debitBalance(input: LedgerInput): Promise<LedgerEntry> {
-    return this.#appendLedger('debit', input);
+  async debitBalance(input: LedgerInput, tx?: Storage): Promise<LedgerEntry> {
+    return this.#appendLedger('debit', input, tx);
   }
 
   /**
@@ -3327,9 +3369,10 @@ export class PaymentEngine {
   async #appendLedger(
     direction: LedgerEntry['direction'],
     input: LedgerInput,
+    tx: Storage = this.#storage,
   ): Promise<LedgerEntry> {
     validateAmount(input.amount);
-    return this.#storage.ledger.append({
+    return tx.ledger.append({
       id: this.#ids.next('led'),
       provider: input.provider,
       currency: input.currency.toUpperCase(),

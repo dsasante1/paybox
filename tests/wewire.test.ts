@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp, buildContext, loadConfig, type PayboxContext } from '@paybox/api';
@@ -483,6 +484,181 @@ describe('the Ghana corridor', () => {
     const response = await post('/v1/collections', collection('0240000001', 'XXX'));
     expect(response.statusCode).toBe(400);
     expect(response.json().error.message).toBe('Unknown account code for this channel.');
+  });
+
+  describe('one disbursement per idempotencyKey, whatever happens', () => {
+    const disbursement = (key: string) => ({
+      idempotencyKey: key,
+      amount: 100,
+      currency: 'GHS',
+      channel: 'BANK',
+      accountCode: 'GCB',
+      accountNumber: '1234567890123',
+      accountName: 'Acme Ltd',
+    });
+    const disbursementsFor = async (key: string) =>
+      (await context.storage.transfers.list({ limit: 500 })).items.filter(
+        (row) => row.provider === 'wewire' && row.metadata.idempotency_key === key,
+      );
+
+    /** Fail one storage call once, on the outer storage and inside every transaction. */
+    function failOnce(repo: 'idempotency' | 'jobs', method: string) {
+      let armed = true;
+      const patch = (target: Record<string, unknown>) => {
+        const holder = target[repo] as Record<string, (...args: unknown[]) => Promise<unknown>> & { hooked?: boolean };
+        if (holder.hooked) return;
+        const real = holder[method]!.bind(holder);
+        holder[method] = async (...args: unknown[]) => {
+          if (armed) {
+            armed = false;
+            throw new Error('simulated crash');
+          }
+          return real(...args);
+        };
+        holder.hooked = true;
+      };
+      const storage = context.storage as unknown as Record<string, unknown> & { transaction: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> };
+      patch(storage);
+      const realTransaction = storage.transaction.bind(storage);
+      storage.transaction = (fn) =>
+        realTransaction(async (tx) => {
+          patch(tx as Record<string, unknown>);
+          return fn(tx);
+        });
+      return () => {
+        storage.transaction = realTransaction;
+      };
+    }
+
+    it('makes one disbursement from two identical requests sent at once', async () => {
+      await fundWallet('GHS', 1000);
+      const engine = context.engine as unknown as { createTransfer: (...args: unknown[]) => Promise<unknown> };
+      const real = engine.createTransfer.bind(context.engine);
+      engine.createTransfer = async (...args: unknown[]) => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return real(...args);
+      };
+      const [a, b] = await Promise.all([post('/v1/disbursements', disbursement('race-1')), post('/v1/disbursements', disbursement('race-1'))]);
+      engine.createTransfer = real;
+      expect([a.statusCode, b.statusCode]).toEqual([202, 202]);
+      expect(a.json()).toEqual(b.json());
+      expect(await disbursementsFor('race-1')).toHaveLength(1);
+    });
+
+    it('answers a retry with the disbursement a crashed request made, not a second one', async () => {
+      await fundWallet('GHS', 1000);
+      const restore = failOnce('idempotency', 'put');
+      const first = await post('/v1/disbursements', disbursement('crash-1'));
+      restore();
+      expect(first.statusCode).toBeGreaterThanOrEqual(500);
+      const retried = await post('/v1/disbursements', disbursement('crash-1'));
+      expect(retried.statusCode).toBe(202);
+      expect(await disbursementsFor('crash-1')).toHaveLength(1);
+    });
+
+    it('answers a changed body after a crash with 409, and the original body with its own payout', async () => {
+      await fundWallet('GHS', 1000);
+      const restore = failOnce('idempotency', 'put');
+      const first = await post('/v1/disbursements', disbursement('crash-3'));
+      restore();
+      expect(first.statusCode).toBeGreaterThanOrEqual(500);
+      const changed = await post('/v1/disbursements', { ...disbursement('crash-3'), amount: 250 });
+      expect(changed.statusCode).toBe(409);
+      const original = await post('/v1/disbursements', disbursement('crash-3'));
+      expect(original.statusCode).toBe(202);
+      expect(await disbursementsFor('crash-3')).toHaveLength(1);
+    });
+
+    it('recognises a crash retry whose fields come in another order as the same request', async () => {
+      await fundWallet('GHS', 1000);
+      const restore = failOnce('idempotency', 'put');
+      const first = await post('/v1/disbursements', disbursement('crash-4'));
+      restore();
+      expect(first.statusCode).toBeGreaterThanOrEqual(500);
+      const reordered = Object.fromEntries(Object.entries(disbursement('crash-4')).reverse());
+      const retried = await post('/v1/disbursements', reordered);
+      expect(retried.statusCode, retried.body).toBe(202);
+      expect(await disbursementsFor('crash-4')).toHaveLength(1);
+    });
+
+    it('recovers an offshore payout a crashed request made, and refuses a changed body', async () => {
+      await fundWallet('EUR', 5000);
+      const accountId = await createBeneficiary();
+      const payout = {
+        idempotencyKey: 'crash-5',
+        from: 'EUR',
+        to: 'EUR',
+        amount: 100,
+        beneficiaryAccountId: accountId,
+        description: 'Retry after a crash',
+        purposeCode: 'POP007',
+        feeBearer: 'SELF',
+      };
+      const restore = failOnce('idempotency', 'put');
+      const first = await post('/v1/transactions/initiate-payout', payout);
+      restore();
+      expect(first.statusCode).toBeGreaterThanOrEqual(500);
+      expect((await post('/v1/transactions/initiate-payout', { ...payout, amount: 200 })).statusCode).toBe(409);
+      const retried = await post('/v1/transactions/initiate-payout', payout);
+      expect(retried.statusCode, retried.body).toBe(200);
+      expect(await disbursementsFor('crash-5')).toHaveLength(1);
+    });
+
+    it('recovers a collection a crashed request made, and refuses a changed body', async () => {
+      const collection = {
+        idempotencyKey: 'crash-6',
+        amount: 100,
+        currency: 'GHS',
+        channel: 'MOBILE_MONEY',
+        accountCode: 'MTN',
+        accountNumber: '0240000099',
+        accountName: 'Jane Mensah',
+      };
+      const collectionsFor = async (key: string) =>
+        (await context.storage.payments.list({ provider: 'wewire', limit: 500 })).items.filter(
+          (row) => row.metadata.idempotency_key === key,
+        );
+      const restore = failOnce('idempotency', 'put');
+      const first = await post('/v1/collections', collection);
+      restore();
+      expect(first.statusCode).toBeGreaterThanOrEqual(500);
+      expect((await post('/v1/collections', { ...collection, amount: 250 })).statusCode).toBe(409);
+      const retried = await post('/v1/collections', collection);
+      expect(retried.statusCode, retried.body).toBe(202);
+      expect(await collectionsFor('crash-6')).toHaveLength(1);
+    });
+
+    it('still replays a key recorded by paybox 0.6.0, whose hash kept the fields in their order', async () => {
+      const body = { ...disbursement('legacy-1') };
+      const legacyHash = createHash('sha256')
+        .update(`POST:/wewire/v1/disbursements:${JSON.stringify(body)}`)
+        .digest('hex');
+      await context.storage.idempotency.put({
+        provider: 'wewire',
+        key: 'legacy-1',
+        requestHash: legacyHash,
+        responseStatus: 202,
+        responseBody: JSON.stringify({ recorded: 'by 0.6.0' }),
+        createdAt: '2026-01-01T00:00:00.000Z',
+      });
+      const replay = await post('/v1/disbursements', body);
+      expect(replay.statusCode).toBe(202);
+      expect(replay.json()).toEqual({ recorded: 'by 0.6.0' });
+    });
+
+    it('never leaves a disbursement reserved with no job to settle it', async () => {
+      await fundWallet('GHS', 1000);
+      const restore = failOnce('jobs', 'enqueue');
+      const first = await post('/v1/disbursements', disbursement('crash-2'));
+      restore();
+      expect(first.statusCode).toBeGreaterThanOrEqual(500);
+      const retried = await post('/v1/disbursements', disbursement('crash-2'));
+      expect(retried.statusCode).toBe(202);
+      const made = await disbursementsFor('crash-2');
+      expect(made).toHaveLength(1);
+      await advance('1m');
+      expect((await context.storage.transfers.byId(made[0]!.id))!.status).toBe('successful');
+    });
   });
 
   it('disburses to a bank and debits the wallet immediately', async () => {

@@ -7,6 +7,7 @@ import type { Actor } from './actor.js';
 import { appCodeLock, appConnectionLock, appLock, withLock } from './locks.js';
 import { alnumId, hexId, signingSecret } from './ids.js';
 import type { BachsState, StoredAccount, StoredEndpoint } from './state.js';
+import { bachsState } from './state.js';
 import {
   detailsOf,
   parseDetails,
@@ -231,8 +232,8 @@ export class BachsApps {
     return raw ? (JSON.parse(raw) as T) : null;
   }
 
-  async #put(key: string, value: unknown): Promise<void> {
-    await this.#storage.providerState.put(PROVIDER, key, JSON.stringify(value), this.#clock.nowISO());
+  async #put(key: string, value: unknown, store: Storage = this.#storage): Promise<void> {
+    await store.providerState.put(PROVIDER, key, JSON.stringify(value), this.#clock.nowISO());
   }
 
   async app(clientId: string): Promise<StoredApp | null> {
@@ -258,8 +259,8 @@ export class BachsApps {
     return rows.map((row) => JSON.parse(row.value) as StoredConnection);
   }
 
-  async #saveConnection(connection: StoredConnection): Promise<void> {
-    await this.#put(`app-conn:${connection.id}`, connection);
+  async #saveConnection(connection: StoredConnection, store: Storage = this.#storage): Promise<void> {
+    await this.#put(`app-conn:${connection.id}`, connection, store);
   }
 
   async saveRequest(request: StoredAuthRequest): Promise<void> {
@@ -346,7 +347,27 @@ export class BachsApps {
     return Math.max(0, Math.min(ACCESS_TTL_S, remaining));
   }
 
-  async #issue(connection: StoredConnection): Promise<{ access: string; refresh: string; connection: StoredConnection }> {
+  /**
+   * New tokens for a connection, and its expiry rescheduled, as one write:
+   * a crash can no longer leave tokens issued with no job to end the
+   * connection after 90 days. `store` is the transaction this runs in.
+   */
+  async #issueAndSchedule(
+    connection: StoredConnection,
+    extraWrites?: (tx: Storage) => Promise<void>,
+  ): Promise<{ access: string; refresh: string; connection: StoredConnection }> {
+    return this.#storage.transaction(async (tx) => {
+      await extraWrites?.(tx);
+      const issued = await this.#issue(connection, tx);
+      await this.#scheduleExpiry(issued.connection, tx);
+      return issued;
+    });
+  }
+
+  async #issue(
+    connection: StoredConnection,
+    store: Storage,
+  ): Promise<{ access: string; refresh: string; connection: StoredConnection }> {
     const access = `sk_sandbox_${this.#ids.token(8)}_${this.#ids.token(43)}`;
     const refresh = this.#ids.token(43);
     const updated: StoredConnection = {
@@ -362,12 +383,12 @@ export class BachsApps {
       // "Never send an old refresh token again. Bachs takes that as a stolen
       // token and ends the connection." Marked spent before it stops being
       // current, so a lookup in between always finds it one way or the other.
-      await this.#storage.providerState.put(PROVIDER, `app-refresh-old:${connection.refreshHash}`, connection.id, this.#clock.nowISO());
-      await this.#storage.providerState.delete(PROVIDER, `app-refresh:${connection.refreshHash}`);
+      await store.providerState.put(PROVIDER, `app-refresh-old:${connection.refreshHash}`, connection.id, this.#clock.nowISO());
+      await store.providerState.delete(PROVIDER, `app-refresh:${connection.refreshHash}`);
     }
-    await this.#storage.providerState.put(PROVIDER, `app-access:${updated.accessHash}`, updated.id, this.#clock.nowISO());
-    await this.#storage.providerState.put(PROVIDER, `app-refresh:${updated.refreshHash}`, updated.id, this.#clock.nowISO());
-    await this.#saveConnection(updated);
+    await store.providerState.put(PROVIDER, `app-access:${updated.accessHash}`, updated.id, this.#clock.nowISO());
+    await store.providerState.put(PROVIDER, `app-refresh:${updated.refreshHash}`, updated.id, this.#clock.nowISO());
+    await this.#saveConnection(updated, store);
     return { access, refresh, connection: updated };
   }
 
@@ -383,11 +404,11 @@ export class BachsApps {
     };
   }
 
-  async #scheduleExpiry(connection: StoredConnection): Promise<void> {
+  async #scheduleExpiry(connection: StoredConnection, store: Storage): Promise<void> {
     const group = `bachs-app-connection:${connection.id}`;
-    await this.#storage.jobs.cancelGroup(group);
+    await store.jobs.cancelGroup(group);
     const now = this.#clock.nowISO();
-    await this.#storage.jobs.enqueue({
+    await store.jobs.enqueue({
       id: this.#ids.next('job'),
       kind: BACHS_APP_EXPIRE_JOB,
       payload: { connectionId: connection.id, endsAt: connection.endsAt },
@@ -407,13 +428,13 @@ export class BachsApps {
   handleExpireJob = async (job: Job): Promise<void> => {
     const connection = await this.connection(String(job.payload.connectionId ?? ''));
     if (!connection || connection.endedAt !== null || connection.endsAt !== job.payload.endsAt) return;
-    await this.end(connection, 'expired');
+    await this.end(connection, 'expired', String(job.payload.endsAt));
   };
 
   async exchangeCode(
     app: StoredApp,
     body: Record<string, unknown>,
-    setUpWebhook: (app: StoredApp, account: string, scopes: string[]) => Promise<{ id: string; secret: string } | null>,
+    setUpWebhook: (app: StoredApp, account: string, scopes: string[]) => Promise<PreparedWebhook | null>,
   ): Promise<Record<string, unknown>> {
     const code = typeof body.code === 'string' ? body.code : '';
     const verifier = typeof body.code_verifier === 'string' ? body.code_verifier : '';
@@ -440,7 +461,7 @@ export class BachsApps {
     code: string,
     verifier: string,
     redirectUri: string,
-    setUpWebhook: (app: StoredApp, account: string, scopes: string[]) => Promise<{ id: string; secret: string } | null>,
+    setUpWebhook: (app: StoredApp, account: string, scopes: string[]) => Promise<PreparedWebhook | null>,
   ): Promise<Record<string, unknown>> {
     const key = `app-code:${hash(code)}`;
     const stored = await this.#get<StoredCode>(key);
@@ -463,6 +484,9 @@ export class BachsApps {
       }
     }
 
+    // Prepared here (ids, secret, sequence), written inside the transaction
+    // below with the connection, so a crash cannot leave an endpoint behind
+    // that receives the business's events with no connection to own it.
     const webhook = await setUpWebhook(app, stored.account, stored.scopes);
     const now = this.#clock.nowISO();
     const connection: StoredConnection = {
@@ -479,9 +503,13 @@ export class BachsApps {
       endReason: null,
       createdAt: now,
     };
-    await this.#put(key, { ...stored, usedAt: now, connectionId: connection.id } satisfies StoredCode);
-    const issued = await this.#issue(connection);
-    await this.#scheduleExpiry(issued.connection);
+    // The code marked used, the tokens and the 90-day expiry job commit
+    // together: a crash between them can no longer leave a connection that
+    // never ends, or a spent code with nothing to show for it.
+    const issued = await this.#issueAndSchedule(connection, async (tx) => {
+      await webhook?.write(tx);
+      await this.#put(key, { ...stored, usedAt: now, connectionId: connection.id } satisfies StoredCode, tx);
+    });
     return {
       ...this.#tokenBody(issued),
       // "The webhook fields come only when your app has a webhook URL, and
@@ -516,8 +544,7 @@ export class BachsApps {
       }
       // "Each refresh moves the connection's end to 90 days from now."
       const extended = { ...connection, endsAt: new Date(this.#clock.now() + CONNECTION_TTL_MS).toISOString() };
-      const issued = await this.#issue(extended);
-      await this.#scheduleExpiry(issued.connection);
+      const issued = await this.#issueAndSchedule(extended);
       return this.#tokenBody(issued);
     });
     if (outcome === 'reused') {
@@ -548,13 +575,31 @@ export class BachsApps {
    * business stop." The endpoint is narrowed to `app.deauthorized` rather
    * than removed, so that last event and its retries still go out.
    */
-  async end(connection: StoredConnection, reason: 'merchant' | 'app' | 'expired' | 'deleted' | 'suspended'): Promise<void> {
-    return withLock(appConnectionLock(connection.id), () => this.#end(connection.id, reason));
+  async end(
+    connection: StoredConnection,
+    reason: 'merchant' | 'app' | 'expired' | 'deleted' | 'suspended',
+    /**
+     * The end date the caller decided on (the expiry job's). Re-checked under
+     * the lock: a refresh that moved the end meanwhile wins, and the
+     * connection it just extended is not ended.
+     */
+    ifEndsAt?: string,
+  ): Promise<void> {
+    return withLock(appConnectionLock(connection.id), () => this.#end(connection.id, reason, ifEndsAt));
   }
 
-  async #end(connectionId: string, reason: 'merchant' | 'app' | 'expired' | 'deleted' | 'suspended'): Promise<void> {
+  async #end(
+    connectionId: string,
+    reason: 'merchant' | 'app' | 'expired' | 'deleted' | 'suspended',
+    ifEndsAt?: string,
+  ): Promise<void> {
     const current = await this.connection(connectionId);
     if (!current || current.endedAt !== null) return;
+    if (ifEndsAt !== undefined && current.endsAt !== ifEndsAt) return;
+    // The event, the refresh key, the expiry job, the endpoint narrowing and
+    // the connection's end commit as one: a crash part-way can no longer leave
+    // a live connection with no expiry, or send app.deauthorized for a
+    // connection that keeps working. The event still goes out after commit.
     await this.#engine.recordEvent({
       provider: PROVIDER,
       type: 'app.deauthorized',
@@ -567,18 +612,21 @@ export class BachsApps {
         reason,
         endpoint: current.endpointId,
       },
+      apply: async (tx) => {
+        // The access token's key stays, for the reason in #issue: an ended
+        // token must still be known as an app's, or it would pass as a
+        // platform key.
+        await tx.providerState.delete(PROVIDER, `app-refresh:${current.refreshHash}`);
+        await tx.jobs.cancelGroup(`bachs-app-connection:${current.id}`);
+        if (current.endpointId) {
+          await tx.webhooks.updateEndpoint(current.endpointId, {
+            eventTypes: ['app.deauthorized'],
+            updatedAt: this.#clock.nowISO(),
+          });
+        }
+        await this.#saveConnection({ ...current, endedAt: this.#clock.nowISO(), endReason: reason }, tx);
+      },
     });
-    // The access token's key stays, for the reason in #issue: an ended token
-    // must still be known as an app's, or it would pass as a platform key.
-    await this.#storage.providerState.delete(PROVIDER, `app-refresh:${current.refreshHash}`);
-    await this.#storage.jobs.cancelGroup(`bachs-app-connection:${current.id}`);
-    if (current.endpointId) {
-      await this.#storage.webhooks.updateEndpoint(current.endpointId, {
-        eventTypes: ['app.deauthorized'],
-        updatedAt: this.#clock.nowISO(),
-      });
-    }
-    await this.#saveConnection({ ...current, endedAt: this.#clock.nowISO(), endReason: reason });
   }
 
   /** The actor an access token runs as: the business it was approved for. */
@@ -587,6 +635,16 @@ export class BachsApps {
     if (!account) throw new PayboxError('authentication_failed', 'Invalid API key', { details: { bachsCode: 'UNAUTHORIZED' } });
     return { account, id: account.id, pot: account.engineId };
   }
+}
+
+/**
+ * An app's webhook endpoint, decided but not yet written: the code exchange
+ * writes it inside the transaction that creates the connection.
+ */
+export interface PreparedWebhook {
+  id: string;
+  secret: string;
+  write: (tx: Storage) => Promise<void>;
 }
 
 /* ----------------------------------- routes ----------------------------------- */
@@ -848,7 +906,7 @@ export function registerAppRoutes(fastify: FastifyInstance, deps: AppRouteDeps):
       return needed === null || grants(scopes, needed);
     });
     const now = clock.nowISO();
-    const endpoint = await storage.webhooks.createEndpoint({
+    const endpoint = {
       id: hexId(ids, 'whe', 16),
       provider: PROVIDER,
       url: app.webhookUrl,
@@ -859,7 +917,10 @@ export function registerAppRoutes(fastify: FastifyInstance, deps: AppRouteDeps):
       previousSecrets: [],
       createdAt: now,
       updatedAt: now,
-    });
+    };
+    // The sequence number comes from the outer state's counter, before any
+    // transaction: a counter built on the transaction's handle would start
+    // from the stored value and could hand out a number twice.
     const stored: StoredEndpoint = {
       account,
       id: endpoint.id,
@@ -869,8 +930,14 @@ export function registerAppRoutes(fastify: FastifyInstance, deps: AppRouteDeps):
       disabledAt: null,
       disabledReason: null,
     };
-    await state.endpoints.put(stored);
-    return { id: endpoint.id, secret: endpoint.secret };
+    return {
+      id: endpoint.id,
+      secret: endpoint.secret,
+      write: async (tx: Storage) => {
+        await tx.webhooks.createEndpoint(endpoint);
+        await bachsState(tx, () => clock.nowISO()).endpoints.put(stored);
+      },
+    };
   }
 
   fastify.post<{ Body: Record<string, unknown> }>('/v1/connect/oauth/token', async (request, reply) => {

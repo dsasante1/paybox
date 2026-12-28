@@ -446,6 +446,7 @@ export async function buildApp(context: PayboxContext): Promise<FastifyInstance>
           baseUrl: context.baseUrl,
           basePath: '/wise',
           hmacSecret: context.wiseKeys.hmacSecret,
+          warn: (event, meta) => context.logger.warn(event, meta),
           allowAnyKey: context.config.security.allowAnyKey,
           autoAdvance: context.config.simulation.autoAdvance,
           autoAdvanceDelayMs: context.config.simulation.autoAdvanceDelayMs,

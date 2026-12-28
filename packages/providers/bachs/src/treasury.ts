@@ -466,7 +466,11 @@ export class BachsTreasury {
    * amount, in the charge's currency, and the hold comes back; when it fails,
    * the hold just comes back. Call inside `exclusive`.
    */
-  async holdForRefund(input: { refundId: string; currency: string; amount: number; pot: string | null }): Promise<void> {
+  /** `tx`: the refund's own transaction, so the hold commits with the refund. */
+  async holdForRefund(
+    input: { refundId: string; currency: string; amount: number; pot: string | null },
+    tx?: Storage,
+  ): Promise<void> {
     await this.#engine.debitBalance({
       provider: PROVIDER,
       currency: input.currency,
@@ -474,7 +478,7 @@ export class BachsTreasury {
       reason: 'refund_hold',
       resourceId: input.refundId,
       subaccountId: input.pot,
-    });
+    }, tx);
   }
 
   /** Refund holds, in every pot, still taken although their refund has succeeded or failed. */

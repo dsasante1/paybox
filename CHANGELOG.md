@@ -163,6 +163,41 @@ New features the providers published, now built too:
 - **Security:** fastify 5.12.10 (four high advisories, including
   CVE-2026-147697) and semver 7.8.6 (a medium ReDoS reached through fastify),
   both lockfile-only (#58).
+- **No half-done work after a crash.** A Quid return's reference is recorded
+  in the same transaction as its credit, so a repeated reference never
+  credits twice. A Wise settlement's money, its intents and `MATCHED` commit
+  together, and one cut short is finished by the next read or funds. A Bachs
+  connection's tokens, its webhook endpoint and its 90-day expiry are written
+  together. A Quid import accept, or a batch replacement, commits whole.
+  A Bachs connection's end commits whole, and its expiry job no longer ends a
+  connection a refresh just extended. A Bachs refund's hold, record and
+  settlement commit with the refund. A WeWire payout's settle job commits with
+  the payout, two requests with one `idempotencyKey` make one payout, and a
+  retry after a crash answers with the payout already made (a changed body is
+  a `409`). The field order of a WeWire request body no longer matters to a
+  key recorded from now on; a key recorded by 0.6.0 still replays when its
+  request is sent again in its original order. A Quid batch submission cut
+  short can be finished by submitting again, or closed by cancelling it,
+  which keeps what was already paid. A Wise row of 0 no longer blocks its
+  settlement, and an amount smaller than one minor unit
+  is refused before anything is stored. Engine seams: `apply(tx)` on
+  `createTransfer`, `transitionTransfer`, `reverseTransfer` and `createRefund`,
+  `tx` on `creditBalance`/`debitBalance` (docs/architecture.md). For the same
+  seed, ids now differ from 0.6.0 for a Wise settlement, a WeWire payout or
+  disbursement, a Bachs refund and a Bachs app code exchange, because the
+  adapter's writes now draw their ids inside the engine's transaction, before
+  its event id. Runs of this version are still identical to each other.
+- **Stripe state errors carry Stripe's own code**, or none: a refusal on a
+  PaymentIntent, SetupIntent or PaymentMethod names that object's
+  `*_unexpected_state`, a charge captured twice is `charge_already_captured`,
+  adding a line to a finalized invoice is `invoice_not_editable`, and
+  subscriptions, paying/voiding/finalizing invoices, Checkout Sessions,
+  payouts and refunds carry no `code`, as Stripe documents none for them.
+  Before, every one said `payment_intent_unexpected_state`, including a refund
+  refused because its PaymentIntent had not succeeded.
+- **Quid import batches are always created.** A long import reference no
+  longer truncates into another import's batch name, and a batch already
+  holding the name no longer blocks the accept (docs/quiddpay.md).
 
 ## 0.6.0 — 2026-12-04
 

@@ -138,7 +138,19 @@ body; the two Africa endpoints document the same replay semantics on their own
 pages. The adapter implements exactly those three. Replaying a key with a
 different body is a `409 RESOURCE_ALREADY_EXISTS`, not a cache hit. paybox's
 shared idempotency hook reads a header, so it is deliberately **not**
-registered for WeWire — the quirk stays in the adapter that has it.
+registered for WeWire — the quirk stays in the adapter that has it. Two
+requests with one key take turns, so the second replays the first when the
+first succeeded (a first request that failed recorded nothing, and the second
+runs as new). A request
+that died after making its payout or collection but before recording the
+response is answered, on retry, with the one it made, and a retry with another
+body, or on the other payout endpoint (`initiate-payout` and `disbursements`
+share their keys), is the same `409` a recorded key gives. The field order of
+a body does not matter to a key recorded by this version; a key recorded by
+paybox 0.6.0 replays only for the body in the order it was first sent. The replayed response shows the row's status now,
+which may have moved on. A collection and a payout are not checked against
+each other: reusing one key for both after a crash makes the second. A payout's
+settle job is queued in the same transaction as the payout.
 
 **`balanceBefore` and `balanceAfter` are folded, not stored.** Every wallet
 transaction carries them, and they come from the same append-only ledger that

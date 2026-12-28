@@ -683,4 +683,64 @@ describe('payout returns: a failed return keeps its reference usable', () => {
     const transfer = (await context.storage.transfers.list({ limit: 100 })).items.find((row) => row.metadata.client_reference === 'PO-RET-4');
     expect(transfer!.metadata.return_reference).toBe('');
   });
+
+  it('never credits a return twice when the reference fails to record (a crash at that point)', async () => {
+    const { body: recipient } = await bankRecipient();
+    const id = (await post(`${API}/payouts`, { recipient_id: recipient.id, amount_minor: 10_000, client_reference: 'PO-RET-5' })).json().id;
+    const before = await context.engine.getBalance('quiddpay', 'GHS');
+    // The reference write fails once, wherever it is made from.
+    let armed = true;
+    const failRef = (state: { put: (...args: unknown[]) => Promise<unknown> }) => {
+      const real = state.put.bind(state);
+      state.put = async (...args: unknown[]) => {
+        if (armed && String(args[1]).startsWith('return-ref:')) {
+          armed = false;
+          throw new Error('simulated crash before the reference was recorded');
+        }
+        return real(...args);
+      };
+    };
+    failRef(context.storage.providerState as never);
+    const storage = context.storage as unknown as { transaction: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> };
+    const realTransaction = storage.transaction.bind(context.storage);
+    storage.transaction = (fn) =>
+      realTransaction(async (tx) => {
+        failRef((tx as { providerState: never }).providerState);
+        return fn(tx);
+      });
+    const first = await post(`/quiddpay/paybox/payouts/${id}/return`, { amount_minor: 3_000, return_reference: 'RET-CRASH' });
+    storage.transaction = realTransaction;
+    expect(first.statusCode).toBeGreaterThanOrEqual(500);
+    const retried = await post(`/quiddpay/paybox/payouts/${id}/return`, { amount_minor: 3_000, return_reference: 'RET-CRASH' });
+    expect(retried.statusCode).toBe(200);
+    const again = await post(`/quiddpay/paybox/payouts/${id}/return`, { amount_minor: 3_000, return_reference: 'RET-CRASH' });
+    expect(again.statusCode).toBe(200);
+    // One credit of 3,000 in total, however the first attempt ended.
+    expect((await context.engine.getBalance('quiddpay', 'GHS')) - before).toBe(3_000);
+  });
+
+  it('leaves no return label behind when the return is cut short', async () => {
+    const { body: recipient } = await bankRecipient();
+    const id = (await post(`${API}/payouts`, { recipient_id: recipient.id, amount_minor: 10_000, client_reference: 'PO-RET-6' })).json().id;
+    // The money move fails, and so does anything that would tidy up after it:
+    // a crash, as far as the payout is concerned.
+    const engine = context.engine as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    const realReverse = engine.reverseTransfer!.bind(context.engine);
+    const realMeta = engine.updateTransferMetadata!.bind(context.engine);
+    let metaCalls = 0;
+    engine.reverseTransfer = async () => {
+      throw new Error('simulated crash during the return');
+    };
+    engine.updateTransferMetadata = async (...args: unknown[]) => {
+      metaCalls += 1;
+      if (metaCalls > 1) throw new Error('simulated crash: no tidy-up');
+      return realMeta(...args);
+    };
+    const failed = await post(`/quiddpay/paybox/payouts/${id}/return`, { amount_minor: 2_000, return_reference: 'RET-CUT' });
+    engine.reverseTransfer = realReverse;
+    engine.updateTransferMetadata = realMeta;
+    expect(failed.statusCode).toBeGreaterThanOrEqual(500);
+    const transfer = (await context.storage.transfers.list({ limit: 100 })).items.find((row) => row.metadata.client_reference === 'PO-RET-6');
+    expect(transfer!.metadata.return_reference).toBe('');
+  });
 });

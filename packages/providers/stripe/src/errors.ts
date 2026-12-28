@@ -48,11 +48,9 @@ const ERRORS: Partial<Record<ErrorCode, StripeErrorShape>> = {
     httpStatus: 400,
   },
   idempotency_conflict: { type: 'idempotency_error', httpStatus: 400 },
-  invalid_state_transition: {
-    type: 'invalid_request_error',
-    code: 'payment_intent_unexpected_state',
-    httpStatus: 400,
-  },
+  // No fixed code: which one Stripe uses depends on the object (see
+  // stateCodeFor below), and for most objects Stripe documents none.
+  invalid_state_transition: { type: 'invalid_request_error', httpStatus: 400 },
   refund_exceeds_amount: {
     type: 'invalid_request_error',
     code: 'charge_already_refunded',
@@ -170,7 +168,39 @@ export interface StripeErrorResponse {
   body: { error: Record<string, unknown> };
 }
 
-export function toStripeError(error: unknown): StripeErrorResponse {
+/**
+ * Stripe's `code` for a request refused because of the object's state.
+ *
+ * Stripe documents an "unexpected state" code for three objects only
+ * (docs.stripe.com/error-codes, read 2026-12-27): `payment_intent_`,
+ * `setup_intent_` and `payment_method_unexpected_state`, plus
+ * `invoice_not_editable` for editing an invoice's lines once it is no
+ * longer a draft. For subscriptions, paying, voiding or finalizing an
+ * invoice, Checkout Sessions, payouts and the rest it documents none, and
+ * says that only "some API errors include a code", so those refusals carry
+ * no `code` rather than one paybox made up. The object is read from the
+ * request path, because some of these refusals come from the state machine
+ * rather than from a route that could name the code itself.
+ */
+export function stateCodeFor(path: string | undefined): string | undefined {
+  const resource = /^\/(?:stripe\/)?v1\/([a-z_]+)/.exec(path ?? '')?.[1];
+  switch (resource) {
+    case 'payment_intents':
+      return 'payment_intent_unexpected_state';
+    case 'setup_intents':
+      return 'setup_intent_unexpected_state';
+    case 'payment_methods':
+      return 'payment_method_unexpected_state';
+    // Adding or removing a line on an invoice that is no longer a draft:
+    // "The specified invoice can no longer be edited."
+    case 'invoiceitems':
+      return 'invoice_not_editable';
+    default:
+      return undefined;
+  }
+}
+
+export function toStripeError(error: unknown, path?: string): StripeErrorResponse {
   // A malformed request is the client's fault, not the emulator's. Falling
   // through to the 500 below would tell a developer the server broke when
   // their form body was simply wrong -- and send them debugging paybox
@@ -198,10 +228,12 @@ export function toStripeError(error: unknown): StripeErrorResponse {
   }
 
   if (error instanceof PayboxError) {
-    const shape = ERRORS[error.code] ?? {
+    const found = ERRORS[error.code] ?? {
       type: 'invalid_request_error' as const,
       httpStatus: 400,
     };
+    const stateCode = error.code === 'invalid_state_transition' ? stateCodeFor(path) : undefined;
+    const shape: StripeErrorShape = stateCode ? { ...found, code: stateCode } : found;
     return {
       status: shape.httpStatus,
       body: {

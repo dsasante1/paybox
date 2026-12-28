@@ -335,7 +335,14 @@ printed in the startup banner beside the API token.
 An allocation starts `NEW`. With no funds under its reference it waits in
 `MATCHING_FUNDS`; when funds arrive (before or after), equal amounts make it
 `MATCHED`, then every intent `SETTLED` and the allocation `COMPLETED`, while
-any other amount makes it `MISMATCHED`. Each change sends
+any other amount makes it `MISMATCHED`. `MATCHED`, the money and the intents'
+`SETTLED` commit as one, so a settlement is never half applied; one stopped
+before `COMPLETED` (or rolled back with its funds already here) is finished
+by the next read of the allocation or the next funds on its reference. That
+read can therefore send `allocations#state-changed`, which Wise itself would
+not do on a read; it happens only after such a cut. A row that moves no money
+(a fee of 0) is skipped, and a read always answers, even when finishing the
+allocation fails. Each change sends
 `allocations#state-changed`. Settling credits each `CREDIT` intent's target
 amount, and debits each `DEBIT` one, on paybox's Wise balance, which is one
 balance per currency rather than one per profile. Both webhooks go to

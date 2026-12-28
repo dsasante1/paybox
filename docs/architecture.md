@@ -701,7 +701,7 @@ old behaviour.
 
 ## Seams added in December 2026
 
-Both are opt-in. Nothing that existed before calls them, so no other adapter
+All are opt-in. Nothing that existed before calls them, so no other adapter
 is affected.
 
 ### `reverseTransfer(…, { returnedByRail: true })`: part of a payout comes back
@@ -723,3 +723,19 @@ deliveries do, through the same transport and with `x-paybox-now`, so a test's
 recording transport sees it. It must not be a delivery: nothing is stored,
 nothing is retried, and chaos settings do not apply. `probe` sends exactly
 one request and returns the transport's result.
+
+### `apply` on `createTransfer`, `transitionTransfer`, `reverseTransfer` and `createRefund`, and `tx` on `creditBalance`/`debitBalance`: an adapter's writes commit with the money
+
+An adapter sometimes has to record something in the same breath as a money
+movement, or a crash between the two leaves them disagreeing. Quid records a
+return's reference and label so a repeated reference credits nothing; Wise
+marks an allocation's intents settled as their money moves; WeWire queues a
+payout's settle job with the payout; Bachs holds a refund's money, records the
+refund and queues its settlement with the refund. `createTransfer`,
+`transitionTransfer`, `reverseTransfer` and `createRefund` take an optional
+`apply(tx)` (the two create methods also pass the new row), run inside their
+own transaction after the write and before its event, exactly like
+`recordEvent`'s. `creditBalance` and `debitBalance` take an optional `tx`, so a
+ledger entry made inside a `recordEvent` `apply` commits with that event. As
+with `recordEvent`, writes inside go through `tx`: the outer storage would
+wait on the transaction the engine already holds.

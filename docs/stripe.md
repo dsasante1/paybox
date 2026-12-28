@@ -169,6 +169,21 @@ JSON bodies are **also** accepted, which Stripe does not do. Their SDKs never
 send JSON, but curl users do, and rejecting it produces a baffling 415 rather
 than a useful error.
 
+## Errors for an object in the wrong state
+
+A request refused because of the object's state (capturing what is not
+awaiting capture, resuming what is not paused, voiding a paid invoice) is a
+`400` with `type: invalid_request_error`. Its `code` is Stripe's own where
+Stripe documents one (docs.stripe.com/error-codes, read 2026-12-27):
+`payment_intent_unexpected_state`, `setup_intent_unexpected_state`,
+`payment_method_unexpected_state`, `invoice_not_editable` for adding or
+removing an invoice item on an invoice that is no longer a draft, and
+`charge_already_captured` for a charge captured twice. For subscriptions,
+paying, voiding or finalizing an invoice, Checkout Sessions, payouts and
+refunds Stripe documents no such code, and says only "some API errors include
+a code", so paybox sends none there rather than invent one. `paybox_code:
+invalid_state_transition` is always present.
+
 ## Authentication
 
 `Authorization: Bearer sk_test_...` or `Authorization: Basic <base64 of

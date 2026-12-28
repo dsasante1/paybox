@@ -9,11 +9,14 @@ import {
   type LedgerEntry,
   type Random,
   type Subaccount,
+  type Payment,
+  type Transfer,
 } from '@paybox/shared';
 import type { PaymentEngine, Storage, TransferRecipient } from '@paybox/core';
 import type { PaymentSimulator } from '@paybox/simulator';
 import { assertWewireCredentials } from './auth.js';
 import { toWewireError } from './errors.js';
+import { idempotencyLock, withLock } from './locks.js';
 import { toMinor, toMajor } from './money.js';
 import { assertReferenceForRail, fallbackReference } from './reference.js';
 import { assertAccountDetails, type SettlementRail } from './validation.js';
@@ -108,6 +111,18 @@ const PROVIDER = 'wewire' as const;
  *     recipients. Both are honest fits for models that already exist, which
  *     is why this adapter needs no migration.
  */
+/** JSON with object keys sorted at every level, so field order does not change it. */
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.keys(value as Record<string, unknown>)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`);
+    return `{${entries.join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
 export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fastify, options) => {
   const { engine, simulator, storage, clock, ids, random } = options;
   const autoAdvance = options.autoAdvance ?? true;
@@ -155,36 +170,102 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
     request: FastifyRequest,
     reply: FastifyReply,
     key: string,
-    run: () => Promise<{ status: number; body: unknown }>,
+    /** Given the request's hash, so a row it makes can record which request made it. */
+    run: (requestHash: string) => Promise<{ status: number; body: unknown }>,
   ): Promise<unknown> {
+    // Keys sorted at every level: the same request written with its fields in
+    // another order is the same request.
     const hash = createHash('sha256')
-      .update(`${request.method}:${request.url}:${JSON.stringify(request.body ?? {})}`)
+      .update(`${request.method}:${request.url}:${canonicalJson(request.body ?? {})}`)
       .digest('hex');
 
-    const existing = await storage.idempotency.get(PROVIDER, key);
-    if (existing) {
-      if (existing.requestHash !== hash) {
-        // A replayed key with a different body is a conflict, not a cache
-        // hit. WeWire returns 409 ALREADY_EXISTS for exactly this.
-        throw new PayboxError(
-          'idempotency_conflict',
-          `idempotencyKey "${key}" was already used with a different request body.`,
-          { details: { wewireCode: 'RESOURCE_ALREADY_EXISTS' } },
-        );
+    // Serialised per key: a second request with the same key waits, then
+    // finds the first one's response and replays it.
+    return withLock(idempotencyLock(key), async () => {
+      const existing = await storage.idempotency.get(PROVIDER, key);
+      if (existing) {
+        // A key recorded by paybox 0.6.0 was hashed over the body as sent,
+        // fields in their original order. It still replays after the upgrade.
+        const legacyHash = createHash('sha256')
+          .update(`${request.method}:${request.url}:${JSON.stringify(request.body ?? {})}`)
+          .digest('hex');
+        if (existing.requestHash !== hash && existing.requestHash !== legacyHash) {
+          // A replayed key with a different body is a conflict, not a cache
+          // hit. WeWire returns 409 ALREADY_EXISTS for exactly this.
+          throw new PayboxError(
+            'idempotency_conflict',
+            `idempotencyKey "${key}" was already used with a different request body.`,
+            { details: { wewireCode: 'RESOURCE_ALREADY_EXISTS' } },
+          );
+        }
+        return reply.status(existing.responseStatus).send(JSON.parse(existing.responseBody));
       }
-      return reply.status(existing.responseStatus).send(JSON.parse(existing.responseBody));
-    }
 
-    const result = await run();
-    await storage.idempotency.put({
-      provider: PROVIDER,
-      key,
-      requestHash: hash,
-      responseStatus: result.status,
-      responseBody: JSON.stringify(result.body),
-      createdAt: clock.nowISO(),
+      const result = await run(hash);
+      await storage.idempotency.put({
+        provider: PROVIDER,
+        key,
+        requestHash: hash,
+        responseStatus: result.status,
+        responseBody: JSON.stringify(result.body),
+        createdAt: clock.nowISO(),
+      });
+      return reply.status(result.status).send(result.body);
     });
-    return reply.status(result.status).send(result.body);
+  }
+
+  /**
+   * A transfer or payment an earlier request with this `idempotencyKey`
+   * already made: the process died after making it and before the response
+   * was recorded against the key. The retry answers for it rather than making
+   * another (a second payout would reserve the money twice).
+   */
+  async function transferByKey(key: string, requestHash: string): Promise<Transfer | null> {
+    // Indexed inside the payout's own transaction (keyIndexWrite), so this is
+    // one read, not a scan, on every first-time payout.
+    const id = await storage.providerState.get(PROVIDER, `payout-key:${key}`);
+    const found = id ? await storage.transfers.byId(id) : null;
+    return found ? assertSameRequest(found.metadata, key, requestHash) && found : null;
+  }
+
+  async function paymentByKey(key: string, requestHash: string): Promise<Payment | null> {
+    for (let offset = 0; ; offset += 500) {
+      const page = await storage.payments.list({ provider: PROVIDER, limit: 500, offset });
+      const found = page.items.find((row) => row.metadata.idempotency_key === key);
+      if (found) return assertSameRequest(found.metadata, key, requestHash) && found;
+      if (page.items.length < 500) return null;
+    }
+  }
+
+  /**
+   * The row an earlier request made answers only that same request: another
+   * body, or the same key on another endpoint, is WeWire's 409, exactly as a
+   * replay of a recorded key with a different body is.
+   */
+  function assertSameRequest(metadata: Record<string, unknown>, key: string, requestHash: string): true {
+    const madeBy = metadata.idempotency_request_hash;
+    if (typeof madeBy === 'string' && madeBy !== requestHash) {
+      throw new PayboxError(
+        'idempotency_conflict',
+        `idempotencyKey "${key}" was already used with a different request body.`,
+        { details: { wewireCode: 'RESOURCE_ALREADY_EXISTS' } },
+      );
+    }
+    return true;
+  }
+
+  /** The key's index entry, written in the payout's own transaction. */
+  function keyIndexWrite(tx: Storage, key: string, transferId: string): Promise<void> {
+    return tx.providerState.put(PROVIDER, `payout-key:${key}`, transferId, clock.nowISO());
+  }
+
+  /** Whether a job is still queued in this group (to settle a recovered row). */
+  async function hasQueuedJob(groupKey: string): Promise<boolean> {
+    for (let offset = 0; ; offset += 500) {
+      const page = await storage.jobs.list({ status: 'ready', limit: 500, offset });
+      if (page.items.some((job) => job.groupKey === groupKey)) return true;
+      if (page.items.length < 500) return false;
+    }
   }
 
   /* ------------------------------ helpers ------------------------------ */
@@ -289,9 +370,10 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
     transferId: string,
     outcome: 'successful' | 'failed',
     reason: string | null,
+    store: Storage = storage,
   ): Promise<void> {
     if (!autoAdvance) return;
-    await storage.jobs.enqueue({
+    await store.jobs.enqueue({
       id: ids.next('job'),
       kind: 'transfer.settle',
       payload: { transferId, outcome, ...(reason ? { reason } : {}) },
@@ -340,7 +422,7 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
     authenticate(request);
     const body = initiatePayoutSchema.parse(request.body);
 
-    return idempotent(request, reply, body.idempotencyKey, async () => {
+    return idempotent(request, reply, body.idempotencyKey, async (requestHash) => {
       // Offshore payouts require both, per the request table.
       if (!body.description) {
         throw new PayboxError('validation_failed', 'description is required for offshore payouts.', {
@@ -389,7 +471,13 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
               minorUnitExponent(body.to) - minorUnitExponent(body.from),
             );
 
-      const transfer = await engine.createTransfer({
+      // A payout an earlier attempt with this key made before it died; its
+      // settle job was queued with it (below).
+      const recovered = await transferByKey(body.idempotencyKey, requestHash);
+      if (recovered && recovered.status === 'pending' && !(await hasQueuedJob(`transfer:${recovered.id}`))) {
+        await scheduleTransferOutcome(recovered.id, 'successful', null);
+      }
+      const transfer = recovered ?? await engine.createTransfer({
         provider: PROVIDER,
         amount: sourceMinor,
         currency: body.from,
@@ -402,6 +490,7 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
         sourceSubaccountId: subCustomerId,
         metadata: {
           idempotency_key: body.idempotencyKey,
+          idempotency_request_hash: requestHash,
           purpose_code: body.purposeCode,
           beneficiary_account_id: account.id,
           fee_bearer: body.feeBearer ?? 'SELF',
@@ -412,9 +501,13 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
             ? { supporting_documents: body.supportingDocuments.length }
             : {}),
         },
+        // Queued with the payout: a crash cannot leave it reserved and pending
+        // with nothing to settle it.
+        apply: async (tx, created) => {
+          await scheduleTransferOutcome(created.id, 'successful', null, tx);
+          await keyIndexWrite(tx, body.idempotencyKey, created.id);
+        },
       });
-
-      await scheduleTransferOutcome(transfer.id, 'successful', null);
 
       const { windows } = await ledgerWindows(subCustomerId);
       return {
@@ -1006,7 +1099,7 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
     authenticate(request);
     const body = collectionSchema.parse(request.body);
 
-    return idempotent(request, reply, body.idempotencyKey, async () => {
+    return idempotent(request, reply, body.idempotencyKey, async (requestHash) => {
       assertDestination(body.currency, body.channel as AfricaChannel, body.accountCode, body.accountNumber, {
         collection: true,
       });
@@ -1014,7 +1107,11 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
       const amount = toMinor(body.amount, currency);
       const reference = body.reference ?? fallbackReference((max) => random.int(0, max - 1));
 
-      const payment = await engine.createPayment({
+      // A collection an earlier attempt with this key made before it died. No
+      // engine seam queues its job with it, so a recovered one that lost its
+      // job gets it now.
+      const recovered = await paymentByKey(body.idempotencyKey, requestHash);
+      const payment = recovered ?? await engine.createPayment({
         provider: PROVIDER,
         amount,
         currency,
@@ -1029,6 +1126,7 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
         providerStatus: 'PENDING',
         metadata: {
           idempotency_key: body.idempotencyKey,
+          idempotency_request_hash: requestHash,
           channel: body.channel,
           fee_bearer: body.feeBearer ?? 'payer',
           ...(body.memo ? { memo: body.memo } : {}),
@@ -1038,7 +1136,9 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
       // The published sandbox numbers decide it; anything else succeeds,
       // which is what paybox does everywhere a provider gives no signal.
       const outcome = sandboxOutcome(body.accountCode, body.accountNumber) ?? 'successful';
-      await schedulePaymentOutcome(payment.id, outcome === 'failed' ? 'declined' : 'success');
+      if (!recovered || (recovered.status === 'pending' && !(await hasQueuedJob(`payment:${recovered.id}`)))) {
+        await schedulePaymentOutcome(payment.id, outcome === 'failed' ? 'declined' : 'success');
+      }
 
       return {
         status: 202,
@@ -1067,7 +1167,7 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
     authenticate(request);
     const body = disbursementSchema.parse(request.body);
 
-    return idempotent(request, reply, body.idempotencyKey, async () => {
+    return idempotent(request, reply, body.idempotencyKey, async (requestHash) => {
       assertDestination(
         body.currency,
         body.channel as AfricaChannel,
@@ -1078,7 +1178,13 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
       const amount = toMinor(body.amount, currency);
       const reference = body.reference ?? fallbackReference((max) => random.int(0, max - 1));
 
-      const transfer = await engine.createTransfer({
+      const outcome = sandboxOutcome(body.accountCode, body.accountNumber) ?? 'successful';
+      const failReason = outcome === 'failed' ? 'Operator rejected the transfer' : null;
+      const recovered = await transferByKey(body.idempotencyKey, requestHash);
+      if (recovered && recovered.status === 'pending' && !(await hasQueuedJob(`transfer:${recovered.id}`))) {
+        await scheduleTransferOutcome(recovered.id, outcome, failReason);
+      }
+      const transfer = recovered ?? await engine.createTransfer({
         provider: PROVIDER,
         amount,
         currency,
@@ -1090,17 +1196,15 @@ export const wewirePlugin: FastifyPluginAsync<WewirePluginOptions> = async (fast
         status: 'pending',
         metadata: {
           idempotency_key: body.idempotencyKey,
+          idempotency_request_hash: requestHash,
           channel: body.channel,
           corridor: 'GH',
         },
+        apply: async (tx, created) => {
+          await scheduleTransferOutcome(created.id, outcome, failReason, tx);
+          await keyIndexWrite(tx, body.idempotencyKey, created.id);
+        },
       });
-
-      const outcome = sandboxOutcome(body.accountCode, body.accountNumber) ?? 'successful';
-      await scheduleTransferOutcome(
-        transfer.id,
-        outcome,
-        outcome === 'failed' ? 'Operator rejected the transfer' : null,
-      );
 
       return {
         status: 202,

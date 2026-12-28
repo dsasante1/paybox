@@ -143,8 +143,8 @@ export const stripePlugin: FastifyPluginAsync<StripePluginOptions> = async (
   const autoAdvance = options.autoAdvance ?? true;
   const autoAdvanceDelayMs = options.autoAdvanceDelayMs ?? 3_000;
 
-  fastify.setErrorHandler((error, _request, reply) => {
-    const mapped = toStripeError(error);
+  fastify.setErrorHandler((error, request, reply) => {
+    const mapped = toStripeError(error, request.url);
     return reply.status(mapped.status).send(mapped.body);
   });
 
@@ -3056,6 +3056,8 @@ export const stripePlugin: FastifyPluginAsync<StripePluginOptions> = async (
         throw new PayboxError(
           'invalid_state_transition',
           `Charge ${request.params.charge} has already been captured.`,
+          // Stripe's own code for exactly this (docs.stripe.com/error-codes).
+          { details: { stripeCode: 'charge_already_captured' } },
         );
       }
       // Partial capture would have to shrink the charge amount, and paybox

@@ -110,6 +110,14 @@ describe('pausing', () => {
     expect((await post(`/stripe/v1/subscriptions/${id}/pause`)).statusCode).toBe(400);
   });
 
+  it("carries no PaymentIntent code on a subscription's state refusal, since Stripe documents none", async () => {
+    const id = await activeSubscription();
+    const refused = (await post(`/stripe/v1/subscriptions/${id}/resume`)).json().error;
+    expect(refused.type).toBe('invalid_request_error');
+    expect(refused).not.toHaveProperty('code');
+    expect(refused.paybox_code).toBe('invalid_state_transition');
+  });
+
   it('leaves no pause behind when the pause is refused', async () => {
     const id = await activeSubscription();
     expect((await post(`/stripe/v1/subscriptions/${id}`, { cancel_at_period_end: 'true' })).statusCode).toBe(200);

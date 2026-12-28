@@ -57,6 +57,8 @@ import {
 } from './schemas.js';
 
 export interface WisePluginOptions {
+  /** paybox's own log, for what a route recovers from rather than answers. */
+  warn?: (event: string, meta?: Record<string, unknown>) => void;
   engine: PaymentEngine;
   storage: Storage;
   clock: Clock;
@@ -1307,6 +1309,7 @@ export const wisePlugin: FastifyPluginAsync<WisePluginOptions> = async (fastify,
     authenticate,
     profiles,
     transfers: wiseTransfers,
+    ...(options.warn ? { warn: options.warn } : {}),
   });
 
   /**
