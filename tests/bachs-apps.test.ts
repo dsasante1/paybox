@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { BachsApps } from '@paybox/bachs';
 import { client, sent, startBachs, type BachsBilling } from './bachs-billing-helpers.js';
 
 /**
@@ -110,6 +111,29 @@ const storedConnections = async () =>
   (await env.context.storage.providerState.listByPrefix('bachs', 'app-conn:')).map(
     (row) => JSON.parse(row.value) as { id: string; endedAt: string | null; endReason: string | null },
   );
+
+/**
+ * Wrap a storage repository method wherever it is called from: the outer
+ * storage, and every transaction's handle (writes made inside a transaction
+ * go through the handle, not the outer object).
+ */
+function hookStorage(repo: 'providerState' | 'webhooks', method: string, wrap: (real: (...args: unknown[]) => Promise<unknown>) => (...args: unknown[]) => Promise<unknown>) {
+  const patch = (target: Record<string, unknown>) => {
+    const holder = target[repo] as Record<string, (...args: unknown[]) => Promise<unknown>>;
+    if ((holder[method] as { hooked?: boolean }).hooked) return;
+    const real = holder[method]!.bind(holder);
+    const wrapped = wrap(real) as ((...args: unknown[]) => Promise<unknown>) & { hooked?: boolean };
+    wrapped.hooked = true;
+    holder[method] = wrapped;
+  };
+  const storage = env.context.storage as unknown as Record<string, unknown> & { transaction: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> };
+  patch(storage);
+  const realTransaction = storage.transaction.bind(storage);
+  storage.transaction = (fn) => realTransaction(async (tx) => {
+    patch(tx as Record<string, unknown>);
+    return fn(tx);
+  });
+}
 
 describe('OAuth discovery and authorization', () => {
   it('publishes the endpoints in RFC 8414 form', async () => {
@@ -237,14 +261,13 @@ describe('tokens', () => {
   it('makes one connection, not two, from a code submitted twice at once', async () => {
     const app = await registerApp();
     const code = await approve(app);
-    // Hold the exchange where it sets up the app's webhook, the window between
+    // Hold each exchange just after it reads the code: the window between
     // checking the code and marking it used.
-    const webhooks = env.context.storage.webhooks as unknown as { createEndpoint: (...args: unknown[]) => Promise<unknown> };
-    const realCreate = webhooks.createEndpoint.bind(env.context.storage.webhooks);
-    webhooks.createEndpoint = async (...args: unknown[]) => {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-      return realCreate(...args);
-    };
+    hookStorage('providerState', 'get', (real) => async (...args: unknown[]) => {
+      const value = await real(...args);
+      if (String(args[1]).startsWith('app-code:')) await new Promise((resolve) => setTimeout(resolve, 25));
+      return value;
+    });
     const body = { grant_type: 'authorization_code', code, code_verifier: VERIFIER, redirect_uri: CALLBACK };
     const [a, b] = await Promise.all([token(app, body), token(app, body)]);
     expect([a.statusCode, b.statusCode].sort()).toEqual([200, 400]);
@@ -257,15 +280,13 @@ describe('tokens', () => {
     const app = await registerApp();
     const tokens = await connect(app);
     const body = { grant_type: 'refresh_token', refresh_token: tokens.refresh_token };
-    // Hold each refresh after it has read the connection.
-    const state = env.context.storage.providerState as unknown as { put: (...args: unknown[]) => Promise<unknown> };
-    const realPut = state.put.bind(env.context.storage.providerState);
-    state.put = async (...args: unknown[]) => {
-      if (String(args[1]).startsWith('app-refresh-old:')) await new Promise((resolve) => setTimeout(resolve, 25));
-      return realPut(...args);
-    };
+    // Hold each refresh after it has read the connection, before it issues.
+    hookStorage('providerState', 'get', (real) => async (...args: unknown[]) => {
+      const value = await real(...args);
+      if (String(args[1]).startsWith('app-conn:')) await new Promise((resolve) => setTimeout(resolve, 25));
+      return value;
+    });
     const [a, b] = await Promise.all([token(app, body), token(app, body)]);
-    state.put = realPut;
     expect([a.statusCode, b.statusCode].sort()).toEqual([200, 400]);
     const winner = a.statusCode === 200 ? a : b;
     // No second live refresh chain: the loser ended the connection.
@@ -275,24 +296,21 @@ describe('tokens', () => {
   it('does not bring back a connection whose app was deleted while it refreshed', async () => {
     const app = await registerApp();
     const tokens = await connect(app);
-    const state = env.context.storage.providerState as unknown as { delete: (...args: unknown[]) => Promise<unknown> };
-    const realDelete = state.delete.bind(env.context.storage.providerState);
     let reached!: () => void;
     const inRefresh = new Promise<void>((resolve) => (reached = resolve));
     let armed = true;
-    state.delete = async (...args: unknown[]) => {
+    hookStorage('providerState', 'delete', (real) => async (...args: unknown[]) => {
       if (armed && String(args[1]).startsWith('app-refresh:')) {
         armed = false;
         reached();
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      return realDelete(...args);
-    };
+      return real(...args);
+    });
     const refreshing = token(app, { grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
     await inRefresh;
     expect((await api.del(`/paybox/apps/${app.client_id}`)).statusCode).toBe(204);
     const refreshed = await refreshing;
-    state.delete = realDelete;
     if (refreshed.statusCode === 200) {
       expect((await asApp(refreshed.json().access_token, 'GET', '/v1/payments')).statusCode).toBe(401);
     }
@@ -305,26 +323,110 @@ describe('tokens', () => {
   it('does not leave a live connection for an app deleted during the code exchange', async () => {
     const app = await registerApp();
     const code = await approve(app);
-    const webhooks = env.context.storage.webhooks as unknown as { createEndpoint: (...args: unknown[]) => Promise<unknown> };
-    const realCreate = webhooks.createEndpoint.bind(env.context.storage.webhooks);
     let reached!: () => void;
     const inExchange = new Promise<void>((resolve) => (reached = resolve));
-    webhooks.createEndpoint = async (...args: unknown[]) => {
+    hookStorage('webhooks', 'createEndpoint', (real) => async (...args: unknown[]) => {
       reached();
       await new Promise((resolve) => setTimeout(resolve, 25));
-      return realCreate(...args);
-    };
+      return real(...args);
+    });
     const exchanging = token(app, { grant_type: 'authorization_code', code, code_verifier: VERIFIER, redirect_uri: CALLBACK });
     await inExchange;
     const deleting = api.del(`/paybox/apps/${app.client_id}`);
     const exchanged = await exchanging;
     expect((await deleting).statusCode).toBe(204);
-    webhooks.createEndpoint = realCreate;
     expect(exchanged.statusCode).toBe(200);
     expect((await asApp(exchanged.json().access_token, 'GET', '/v1/payments')).statusCode).toBe(401);
     // The connection the exchange made was ended by the delete, not left live
     // behind a refused token.
     expect((await storedConnections()).map((row) => [row.endedAt !== null, row.endReason])).toEqual([[true, 'deleted']]);
+  });
+
+  it('still expires a connection whose refresh failed while rescheduling its expiry', async () => {
+    const app = await registerApp();
+    const tokens = await connect(app);
+    // The expiry job cannot be queued once: a crash at that point.
+    let armed = true;
+    const patchJobs = (target: Record<string, unknown>) => {
+      const jobs = target.jobs as { enqueue: (...args: unknown[]) => Promise<unknown> } & { hooked?: boolean };
+      if (jobs.hooked) return;
+      const real = jobs.enqueue.bind(jobs);
+      jobs.enqueue = async (...args: unknown[]) => {
+        if (armed) {
+          armed = false;
+          throw new Error('simulated crash before the expiry was queued');
+        }
+        return real(...args);
+      };
+      jobs.hooked = true;
+    };
+    const storage = env.context.storage as unknown as Record<string, unknown> & { transaction: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> };
+    patchJobs(storage);
+    const realTransaction = storage.transaction.bind(storage);
+    storage.transaction = (fn) => realTransaction(async (tx) => {
+      patchJobs(tx as Record<string, unknown>);
+      return fn(tx);
+    });
+    const failed = await token(app, { grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
+    storage.transaction = realTransaction;
+    expect(failed.statusCode).toBeGreaterThanOrEqual(500);
+    await advance('91d');
+    // "A connection you do not refresh for 90 days ends": it still does.
+    expect((await storedConnections()).map((row) => row.endReason)).toEqual(['expired']);
+  });
+
+  it('ends a connection whole or not at all when the end is cut short', async () => {
+    const app = await registerApp();
+    const tokens = await connect(app);
+    const [{ id }] = await storedConnections();
+    // Saving the ended connection fails once: a crash at that point.
+    let armed = true;
+    hookStorage('providerState', 'put', (real) => async (...args: unknown[]) => {
+      if (armed && String(args[1]).startsWith('app-conn:')) {
+        armed = false;
+        throw new Error('simulated crash before the end was saved');
+      }
+      return real(...args);
+    });
+    const failed = await api.post(`/paybox/app-connections/${id}/disconnect`);
+    expect(failed.statusCode).toBeGreaterThanOrEqual(500);
+    // Nothing of it happened: no app.deauthorized, the connection still works.
+    expect(await sent(env, 'app.deauthorized')).toHaveLength(0);
+    expect((await asApp(tokens.access_token, 'GET', '/v1/payments')).statusCode).toBe(200);
+    // And its expiry job survived, so it still ends after 90 days.
+    await advance('91d');
+    expect((await storedConnections()).map((row) => row.endReason)).toEqual(['expired']);
+    expect((await sent(env, 'app.deauthorized')).map((event) => event.data.reason)).toEqual(['expired']);
+  });
+
+  it('does not end a connection that a refresh extended while its expiry job ran', async () => {
+    const app = await registerApp();
+    const tokens = await connect(app);
+    const [connection] = await storedConnections();
+    const stored = JSON.parse((await env.context.storage.providerState.get('bachs', `app-conn:${connection!.id}`))!) as { endsAt: string };
+    const apps = new BachsApps({ engine: env.context.engine, storage: env.context.storage, clock: env.context.clock, ids: env.context.ids });
+    // A day on, so the refresh below really moves the end date (the clock is frozen).
+    await advance('1d');
+    // The job reads the connection, then a refresh lands before it ends it.
+    let reached!: () => void;
+    const jobRead = new Promise<void>((resolve) => (reached = resolve));
+    let armed = true;
+    hookStorage('providerState', 'get', (real) => async (...args: unknown[]) => {
+      const value = await real(...args);
+      if (armed && String(args[1]).startsWith('app-conn:')) {
+        armed = false;
+        reached();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      return value;
+    });
+    const job = apps.handleExpireJob({ payload: { connectionId: connection!.id, endsAt: stored.endsAt } } as never);
+    await jobRead;
+    const refreshed = await token(app, { grant_type: 'refresh_token', refresh_token: tokens.refresh_token });
+    expect(refreshed.statusCode).toBe(200);
+    await job;
+    expect((await asApp(refreshed.json().access_token, 'GET', '/v1/payments')).statusCode).toBe(200);
+    expect(await sent(env, 'app.deauthorized')).toHaveLength(0);
   });
 
   it('refuses a wrong secret, or the secret sent twice', async () => {

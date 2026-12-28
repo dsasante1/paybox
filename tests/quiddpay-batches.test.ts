@@ -480,4 +480,188 @@ describe('CSV imports', () => {
     expect(batches).toHaveLength(1);
   });
 
+
+  /** Make one adapter-state write fail, wherever it is made from: a crash at that point. */
+  function failWrite(matches: (key: string) => boolean): () => void {
+    let armed = true;
+    const patch = (target: Record<string, unknown>) => {
+      const state = target.providerState as { put: (...args: unknown[]) => Promise<unknown> } & { hooked?: boolean };
+      if (state.hooked) return;
+      const real = state.put.bind(state);
+      state.put = async (...args: unknown[]) => {
+        if (armed && matches(String(args[1]))) {
+          armed = false;
+          throw new Error('simulated crash');
+        }
+        return real(...args);
+      };
+      state.hooked = true;
+    };
+    const storage = context.storage as unknown as Record<string, unknown> & { transaction: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> };
+    patch(storage);
+    const realTransaction = storage.transaction.bind(storage);
+    storage.transaction = (fn) =>
+      realTransaction(async (tx) => {
+        patch(tx as Record<string, unknown>);
+        return fn(tx);
+      });
+    return () => {
+      storage.transaction = realTransaction;
+      armed = false;
+    };
+  }
+
+  it('creates each recipient once when an import accept is cut short and accepted again', async () => {
+    const csv = [
+      'recipient_reference,account_type,account_name,bank_id,account_number,network,phone,category,group',
+      'CR-1,bank,Kwame Owusu,gcb-bank,1234567890,,,supplier,',
+      'CR-2,momo,Ama Mensah,,,mtn,0241234567,,',
+    ].join('\n');
+    const preview = (await post(`${API}/payout-imports`, { client_reference: 'IMP-CRASH', kind: 'recipient', csv })).json();
+    const body = { preview_hash: preview.preview_hash, rows: [1, 2] };
+    // The second recipient's write fails: the first was already written.
+    let seen = 0;
+    const restore = failWrite((key) => key.startsWith('recipient:') && ++seen === 2);
+    const first = await post(`/quiddpay/paybox/payout-imports/${preview.id}/accept`, body);
+    restore();
+    expect(first.statusCode).toBeGreaterThanOrEqual(500);
+    const again = await post(`/quiddpay/paybox/payout-imports/${preview.id}/accept`, body);
+    expect(again.statusCode).toBe(200);
+    const recipients = (await context.storage.providerState.listByPrefix('quiddpay', 'recipient:')).filter(
+      (row) => ['CR-1', 'CR-2'].includes((JSON.parse(row.value) as { recipientReference?: string }).recipientReference ?? ''),
+    );
+    expect(recipients).toHaveLength(2);
+  });
+
+  it('leaves one draft when a batch replacement is cut short', async () => {
+    const first = await recipient();
+    const original = (await draft([{ client_reference: 'RP-1', recipient_id: first, amount_minor: 1_000 }], 'B12-OLD')).json();
+    // Marking the old batch replaced fails, after the new one was written.
+    const restore = failWrite((key) => key === `batch:${original.id}`);
+    const replaced = await post(`${API}/payout-batches/${original.id}/replacement`, {
+      client_reference: 'B12-NEW',
+      expected_version: 1,
+      items: [{ client_reference: 'RP-2', recipient_id: first, amount_minor: 1_000, replaces_payout_id: '00000000-0000-4000-8000-000000000002' }],
+    });
+    restore();
+    expect(replaced.statusCode, replaced.body).toBeGreaterThanOrEqual(500);
+    const drafts = (await get(`${API}/payout-batches`)).json().results.filter((batch: { state: string }) => batch.state === 'draft');
+    expect(drafts.map((batch: { client_reference: string }) => batch.client_reference)).toEqual(['B12-OLD']);
+  });
+
+  it('accepts two long import references that differ only at the end, as two batches', async () => {
+    const first = await recipient();
+    const stem = 'R'.repeat(78);
+    const ids: string[] = [];
+    for (const [i, end] of ['A', 'B'].entries()) {
+      const csv = ['client_reference,recipient_id,recipient_reference,amount_minor,notes', `LR-${i},${first},,2500,`].join('\n');
+      const preview = (await post(`${API}/payout-imports`, { client_reference: `${stem}${end}`, kind: 'payout', csv })).json();
+      const accepted = await post(`/quiddpay/paybox/payout-imports/${preview.id}/accept`, { preview_hash: preview.preview_hash, rows: [1] });
+      expect(accepted.statusCode, accepted.body).toBe(200);
+      ids.push(accepted.json().result.batch_id);
+    }
+    const references = await Promise.all(ids.map(async (id) => (await get(`${API}/payout-batches/${id}`)).json().client_reference as string));
+    expect(new Set(references).size).toBe(2);
+    expect(references.every((reference) => reference.length <= 80)).toBe(true);
+  });
+
+  it('accepts an import whose batch name a hand-made batch already holds', async () => {
+    const first = await recipient();
+    await draft([], 'import-IMP-TAKEN');
+    const csv = ['client_reference,recipient_id,recipient_reference,amount_minor,notes', `TK-1,${first},,2500,`].join('\n');
+    const preview = (await post(`${API}/payout-imports`, { client_reference: 'IMP-TAKEN', kind: 'payout', csv })).json();
+    const accepted = await post(`/quiddpay/paybox/payout-imports/${preview.id}/accept`, { preview_hash: preview.preview_hash, rows: [1] });
+    expect(accepted.statusCode, accepted.body).toBe(200);
+    const batch = (await get(`${API}/payout-batches/${accepted.json().result.batch_id}`)).json();
+    expect(batch.client_reference).toBe(`import-${preview.id}`);
+  });
+
+  it('finishes a batch submission cut short, paying nobody twice, and refuses to replace it meanwhile', async () => {
+    const first = await recipient();
+    const second = await recipient('9876543210');
+    const batch = (
+      await draft(
+        [
+          { client_reference: 'CS-A', recipient_id: first, amount_minor: 1_000 },
+          { client_reference: 'CS-B', recipient_id: second, amount_minor: 2_000 },
+        ],
+        'B13-CUT',
+      )
+    ).json();
+    const before = await context.engine.getBalance('quiddpay', 'GHS');
+    // The second payout is created, then the process dies before it is paid.
+    const engine = context.engine as unknown as { transitionTransfer: (...args: unknown[]) => Promise<unknown> };
+    const real = engine.transitionTransfer.bind(context.engine);
+    let calls = 0;
+    engine.transitionTransfer = async (...args: unknown[]) => {
+      calls += 1;
+      if (calls === 2) throw new Error('simulated crash before the second payout was paid');
+      return real(...args);
+    };
+    const cut = await post(`${API}/payout-batches/${batch.id}/submit`, { expected_version: 1 });
+    engine.transitionTransfer = real;
+    expect(cut.statusCode).toBeGreaterThanOrEqual(500);
+    // Meanwhile it cannot be replaced, so nobody can be paid again by a replacement.
+    const replaced = await post(`${API}/payout-batches/${batch.id}/replacement`, {
+      client_reference: 'B13-NEW',
+      expected_version: 1,
+      items: [{ client_reference: 'CS-C', recipient_id: first, amount_minor: 1_000, replaces_payout_id: '00000000-0000-4000-8000-000000000003' }],
+    });
+    expect(replaced.statusCode).toBe(409);
+    // Submitting again finishes it.
+    const finished = await post(`${API}/payout-batches/${batch.id}/submit`, { expected_version: 1 });
+    expect(finished.statusCode, finished.body).toBe(200);
+    expect(finished.json().state).toBe('completed');
+    expect(finished.json().payouts.map((payout: { status: string }) => payout.status)).toEqual(['paid', 'paid']);
+    const ours = (await context.storage.transfers.list({ limit: 100 })).items.filter((row) => row.metadata.batch_id === batch.id);
+    expect(ours).toHaveLength(2);
+    // Each paid once: 3,000 plus two 250 fees.
+    expect(before - (await context.engine.getBalance('quiddpay', 'GHS'))).toBe(3_500);
+  });
+
+  it('accepts an import even when its name and its id-based name are both taken', async () => {
+    const first = await recipient();
+    const csv = ['client_reference,recipient_id,recipient_reference,amount_minor,notes', `TT-1,${first},,2500,`].join('\n');
+    const preview = (await post(`${API}/payout-imports`, { client_reference: 'IMP-BOTH', kind: 'payout', csv })).json();
+    await draft([], 'import-IMP-BOTH');
+    await draft([], `import-${preview.id}`);
+    const accepted = await post(`/quiddpay/paybox/payout-imports/${preview.id}/accept`, { preview_hash: preview.preview_hash, rows: [1] });
+    expect(accepted.statusCode, accepted.body).toBe(200);
+    const batch = (await get(`${API}/payout-batches/${accepted.json().result.batch_id}`)).json();
+    expect(batch.client_reference).toBe(`import-${preview.id}-2`);
+  });
+
+  it('can cancel a submission cut short whose remaining item can no longer be paid', async () => {
+    const first = await recipient();
+    const second = await recipient('9876543210');
+    const batch = (
+      await draft(
+        [
+          { client_reference: 'SK-A', recipient_id: first, amount_minor: 1_000 },
+          { client_reference: 'SK-B', recipient_id: second, amount_minor: 2_000 },
+        ],
+        'B14-STUCK',
+      )
+    ).json();
+    // Cut short after the first payout was made.
+    const engine = context.engine as unknown as { createTransfer: (...args: unknown[]) => Promise<unknown> };
+    const real = engine.createTransfer.bind(context.engine);
+    let calls = 0;
+    engine.createTransfer = async (...args: unknown[]) => {
+      calls += 1;
+      if (calls === 2) throw new Error('simulated crash before the second payout');
+      return real(...args);
+    };
+    expect((await post(`${API}/payout-batches/${batch.id}/submit`, { expected_version: 1 })).statusCode).toBeGreaterThanOrEqual(500);
+    engine.createTransfer = real;
+    // The unpaid item's reference is then used by an ordinary payout, so the
+    // batch can never be resumed.
+    expect((await post(`${API}/payouts`, { recipient_id: second, amount_minor: 500, client_reference: 'SK-B' })).statusCode).toBe(201);
+    expect((await post(`${API}/payout-batches/${batch.id}/submit`, { expected_version: 1 })).statusCode).toBe(409);
+    // Cancelling closes it, with what was already paid listed on it.
+    const cancelled = await post(`${API}/payout-batches/${batch.id}/cancel`, { expected_version: 1, reason: 'Cut short' });
+    expect(cancelled.statusCode, cancelled.body).toBe(200);
+    expect(cancelled.json().state).toBe('cancelled');
+    expect(cancelled.json().payouts.map((payout: { client_reference: string; status: string }) => [payout.client_reference, payout.status])).toEqual([['SK-A', 'paid']]);
+  });
 });

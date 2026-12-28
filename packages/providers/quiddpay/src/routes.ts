@@ -1740,29 +1740,30 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
         );
       }
       const reference = body.return_reference ?? `TEST-RET-${transfer.reference}-${transfer.amountReversed + amount}`;
-      // Written before the engine call because the webhook it publishes reads
-      // the live row; put back if the engine refuses, so a return that never
-      // happened does not relabel the payout.
-      const previousReference = transfer.metadata.return_reference ?? '';
-      await engine.updateTransferMetadata(transfer.id, { return_reference: reference });
-      let returned: Transfer;
-      try {
-        returned =
-          amount < remaining
-            ? await engine.reverseTransfer(transfer.id, amount, { returnedByRail: true })
-            : await engine.transitionTransfer(transfer.id, 'reversed');
-      } catch (error) {
-        await engine.updateTransferMetadata(transfer.id, { return_reference: previousReference });
-        throw error;
+      // The payout's label, the return's reference record and the money all
+      // commit in the engine's own transaction: a return that failed leaves
+      // neither behind, and a crash cannot leave the money moved with no
+      // record that it was ("A repeated economic reference creates no second
+      // credit"), or the label on a return that never happened. The check
+      // above and these writes run under one lock, so two identical returns
+      // cannot both pass it. The webhook reads the live row after commit.
+      const recordReturn = async (tx: Storage) => {
+        const fresh = await tx.transfers.byId(transfer.id);
+        await tx.transfers.update(transfer.id, {
+          metadata: { ...(fresh?.metadata ?? transfer.metadata), return_reference: reference },
+        });
+        if (body.return_reference) {
+          await tx.providerState.put(PROVIDER, `return-ref:${body.return_reference}`, transfer.id, clock.nowISO());
+        }
+      };
+      if (amount < remaining) {
+        await engine.reverseTransfer(transfer.id, amount, { returnedByRail: true, apply: recordReturn });
+      } else {
+        await engine.transitionTransfer(transfer.id, 'reversed', { apply: recordReturn });
       }
-      // Recorded only once the money has moved: a return that failed must not
-      // leave its reference behind to swallow the retry. The check above and
-      // this write run under one lock, so two identical returns cannot both
-      // pass it.
-      if (body.return_reference) {
-        await storage.providerState.put(PROVIDER, `return-ref:${body.return_reference}`, transfer.id, clock.nowISO());
-      }
-      return reply.send(await payoutBody(returned, recipient));
+      // Read back: the engine returns the row as it stood before `apply`
+      // wrote the label.
+      return reply.send(await payoutBody(await loadPayout(transfer.id), recipient));
     }),
   );
 
@@ -1840,6 +1841,7 @@ export const quiddpayPlugin: FastifyPluginAsync<QuiddpayPluginOptions> = async (
   registerPayoutBatches(fastify, {
     engine,
     state,
+    inTransaction: (fn) => storage.transaction((tx) => fn(quiddpayState(tx, () => clock.nowISO()))),
     clock,
     ids,
     api: API,

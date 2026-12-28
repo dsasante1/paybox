@@ -323,7 +323,14 @@ needs an `Idempotency-Key`, which the shared hook then honours.
 
 Submission checks everything first: completeness, unused client references,
 active recipients, the quote, the cap, and the balance. Then it issues every
-item as an ordinary payout, so **a batch is paid whole or not at all**. Each
+item as an ordinary payout, so **a batch is paid whole or not at all**. If a
+submission is cut short part-way (a crash), the batch still reads `draft` but
+can no longer be changed or replaced; submitting it again pays only the items
+not yet paid and completes it. If that is no longer possible (an unpaid item's
+reference has since been used, or its recipient archived), cancelling it closes
+it: what was paid stays paid and is listed on the batch, and the rest is not
+paid. Its `totals` still cover every item, as they did when it was submitted;
+the payouts listed are what actually left the balance. Each
 payout in a batch response carries `batch: { id, client_reference, version,
 state }`. Live approval is a merchant administrator's job and paybox is Test
 only, so `approval_status` is `not_required`, `approval` reads zeroes, and
@@ -347,7 +354,17 @@ Acceptance is "a different person" in Quid's dashboard, so it has no API.
 `preview_hash` and exact `rows`, stands in for it: a recipient import creates
 unverified recipients (with their `recipient_reference` and group), and a
 payout import creates a draft batch. An import's `state` is `previewed` or
-`accepted`, paybox's names.
+`accepted`, paybox's names. Everything an accept creates commits with the
+import marked `accepted`, so an accept cut short creates nothing and can be
+repeated; a batch replacement commits the new batch and the old one's
+`replaced` together, the same way.
+
+The draft batch's `client_reference` is paybox's: `import-<client_reference>`
+when that fits in 80 characters; a longer one is shortened and ends in eight
+characters of a hash of the whole reference, so two references that differ
+only near the end stay apart; and if a batch you created already holds that
+name, `import-<import id>` instead, then `import-<import id>-2`, `-3` and so on
+if that is taken too. The accept never fails on the name.
 
 **The CSV columns are paybox's.** Quid's templates are downloads behind a key
 and their columns are not published. `GET /payout-imports/templates/{kind}`

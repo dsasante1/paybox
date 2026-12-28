@@ -358,6 +358,46 @@ describe('refunds: refusals', () => {
   });
 });
 
+describe('refunds: cut short', () => {
+  it('leaves no refund, hold or record behind when it is cut short, and the retry refunds once', async () => {
+    await endpoint();
+    const { payment_id } = await charge();
+    // Queuing the settlement fails once: a crash at the last step.
+    let armed = true;
+    const patch = (target: Record<string, unknown>) => {
+      const jobs = target.jobs as { enqueue: (...args: unknown[]) => Promise<unknown> } & { hooked?: boolean };
+      if (jobs.hooked) return;
+      const real = jobs.enqueue.bind(jobs);
+      jobs.enqueue = async (...args: unknown[]) => {
+        if (armed && (args[0] as { kind?: string }).kind === 'refund.settle') {
+          armed = false;
+          throw new Error('simulated crash before the settlement was queued');
+        }
+        return real(...args);
+      };
+      jobs.hooked = true;
+    };
+    const storage = context.storage as unknown as Record<string, unknown> & { transaction: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> };
+    patch(storage);
+    const realTransaction = storage.transaction.bind(storage);
+    storage.transaction = (fn) =>
+      realTransaction(async (tx) => {
+        patch(tx as Record<string, unknown>);
+        return fn(tx);
+      });
+    const failed = await refund({ charge_id: payment_id, reference: 'RF-CUT', idempotency_key: 'cut-1' });
+    storage.transaction = realTransaction;
+    expect(failed.statusCode).toBeGreaterThanOrEqual(500);
+    // Nothing of it exists: no refund, so no hold and nothing left pending.
+    expect((await context.storage.refunds.list({ limit: 100 })).items).toHaveLength(0);
+    const retried = await refund({ charge_id: payment_id, reference: 'RF-CUT', idempotency_key: 'cut-1' });
+    expect(retried.statusCode, retried.body).toBe(201);
+    await advance('2s');
+    expect((await get(`/v1/refunds/${retried.json().refund_id}`)).json().status).not.toBe('processing');
+    expect((await context.storage.refunds.list({ limit: 100 })).items).toHaveLength(1);
+  });
+});
+
 describe('refunds: body idempotency_key', () => {
   it('returns the existing refund for the same key on the same charge', async () => {
     const { payment_id } = await charge();

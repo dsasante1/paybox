@@ -14,6 +14,10 @@ import { RecordingTransport } from '@paybox/webhooks';
 let app: FastifyInstance;
 let context: PayboxContext;
 let transport: RecordingTransport;
+/** paybox's own log entries for this test. */
+let logs: { event?: string; msg?: string; [key: string]: unknown }[] = [];
+/** Make paybox's log sink fail, as a broken sink would. */
+let sinkThrows = false;
 
 const START = '2026-05-01T00:00:00.000Z';
 
@@ -24,7 +28,16 @@ beforeEach(async () => {
   process.env.PAYBOX_SEED = 'wise-q4';
   transport = new RecordingTransport();
   const { config } = loadConfig();
-  context = await buildContext({ config, transport, logSink: () => {} });
+  logs = [];
+  sinkThrows = false;
+  context = await buildContext({
+    config,
+    transport,
+    logSink: (entry) => {
+      if (sinkThrows) throw new Error('simulated broken log sink');
+      logs.push(entry as never);
+    },
+  });
   app = await buildApp(context);
   await app.ready();
 });
@@ -204,19 +217,19 @@ describe('settlement allocations', () => {
     ].join('\n') + '\n',
   );
 
-  function allocate(reference: string, expected: number, headers: Record<string, string> | 'sign' = 'sign') {
+  function allocate(reference: string, expected: number, headers: Record<string, string> | 'sign' = 'sign', sar: Buffer = SAR) {
     const command = Buffer.from(JSON.stringify({ paymentReference: reference, expectedTotalAmount: expected, currency: 'USD' }));
     const timestamp = String(Math.floor(Date.parse(START) / 1000));
     const signed =
       headers === 'sign'
         ? {
-            'x-signature': sign(context.wiseKeys.hmacSecret, timestamp, command, SAR),
+            'x-signature': sign(context.wiseKeys.hmacSecret, timestamp, command, sar),
             'x-signature-timestamp': timestamp,
           }
         : headers;
     const form = multipart([
       { name: 'command', bytes: command, type: 'application/json' },
-      { name: 'file', bytes: SAR, filename: 'sar.csv', type: 'text/csv' },
+      { name: 'file', bytes: sar, filename: 'sar.csv', type: 'text/csv' },
     ]);
     return app.inject({
       method: 'POST',
@@ -286,6 +299,147 @@ describe('settlement allocations', () => {
       .map((body) => body.data.resource.data.newState);
     expect(states).toEqual(['MATCHING_FUNDS', 'MATCHED', 'COMPLETED']);
     expect(bodies.every((body) => body.schema_version === '4.0.0')).toBe(true);
+  });
+
+  it('finishes a settlement cut short before COMPLETED, without moving the money twice', async () => {
+    const created = await allocate('BYOPSP_test-client_E5', 100);
+    const id = created.json().id as string;
+    const before = await context.engine.getBalance('wise', 'USD');
+    const engine = context.engine as unknown as { recordEvent: (...args: { data?: { newState?: string } }[]) => Promise<unknown> };
+    const real = engine.recordEvent.bind(context.engine);
+    let armed = true;
+    engine.recordEvent = async (...args) => {
+      if (armed && args[0]?.data?.newState === 'COMPLETED') {
+        armed = false;
+        throw new Error('simulated crash before COMPLETED');
+      }
+      return real(...args);
+    };
+    const funds = await post('/2026Q4/simulation/settlement/funds', { amount: 100, currency: 'USD', paymentReference: 'BYOPSP_test-client_E5' });
+    engine.recordEvent = real;
+    expect(funds.statusCode).toBeGreaterThanOrEqual(500);
+    // Reading it finishes it.
+    expect((await get(`/2026Q4/settlement/allocations/${id}`)).json().state).toBe('COMPLETED');
+    expect(await context.engine.getBalance('wise', 'USD')).toBe(before + 10_000);
+  });
+
+  it('applies no part of a settlement that fails partway, and settles it whole afterwards', async () => {
+    const created = await allocate('BYOPSP_test-client_F6', 100);
+    const id = created.json().id as string;
+    const before = await context.engine.getBalance('wise', 'USD');
+    const engine = context.engine as unknown as { creditBalance: (...args: unknown[]) => Promise<unknown> };
+    const real = engine.creditBalance.bind(context.engine);
+    let calls = 0;
+    engine.creditBalance = async (...args: unknown[]) => {
+      calls += 1;
+      if (calls === 2) throw new Error('simulated crash after the first intent');
+      return real(...args);
+    };
+    const funds = await post('/2026Q4/simulation/settlement/funds', { amount: 100, currency: 'USD', paymentReference: 'BYOPSP_test-client_F6' });
+    engine.creditBalance = real;
+    expect(funds.statusCode).toBeGreaterThanOrEqual(500);
+    // Nothing of it was applied.
+    expect(await context.engine.getBalance('wise', 'USD')).toBe(before);
+    expect((await get(`/2026Q4/settlement/allocations/${id}`)).json().state).toBe('COMPLETED');
+    expect(await context.engine.getBalance('wise', 'USD')).toBe(before + 10_000);
+  });
+
+  it('settles an allocation with a zero-amount row, and every read of it works', async () => {
+    const sar = Buffer.from(
+      [
+        'transactionId,profileId,recipientType,sourceCurrency,sourceAmount,targetCurrency,targetAmount,allocationType,paymentReference,reason,createdAt',
+        'tx-1,12345678,SELLER,USD,100,USD,100,CREDIT,REF-1,Order 1,2026-05-01T00:00:00Z',
+        'tx-2,12345678,PARTNER_FEE,USD,0,USD,0,CREDIT,REF-2,No fee,2026-05-01T00:00:00Z',
+      ].join('\n') + '\n',
+    );
+    const created = await allocate('BYOPSP_test-client_Z0', 100, 'sign', sar);
+    expect(created.statusCode, created.body).toBe(202);
+    const before = await context.engine.getBalance('wise', 'USD');
+    const funds = await post('/2026Q4/simulation/settlement/funds', { amount: 100, currency: 'USD', paymentReference: 'BYOPSP_test-client_Z0' });
+    expect(funds.statusCode, funds.body).toBe(204);
+    const read = await get(`/2026Q4/settlement/allocations/${created.json().id}`);
+    expect(read.statusCode).toBe(200);
+    expect(read.json().state).toBe('COMPLETED');
+    expect(await context.engine.getBalance('wise', 'USD')).toBe(before + 10_000);
+  });
+
+  it('answers a read even when finishing the allocation fails', async () => {
+    const created = await allocate('BYOPSP_test-client_G7', 100);
+    const engine = context.engine as unknown as { creditBalance: (...args: unknown[]) => Promise<unknown> };
+    const real = engine.creditBalance.bind(context.engine);
+    engine.creditBalance = async () => {
+      throw new Error('simulated settlement failure');
+    };
+    await post('/2026Q4/simulation/settlement/funds', { amount: 100, currency: 'USD', paymentReference: 'BYOPSP_test-client_G7' });
+    const read = await get(`/2026Q4/settlement/allocations/${created.json().id}`);
+    engine.creditBalance = real;
+    expect(read.statusCode).toBe(200);
+    expect(read.json().state).toBe('MATCHING_FUNDS');
+    // Not hidden: paybox's own log says why it did not move.
+    expect(JSON.stringify(logs)).toContain('wise.allocation.finish_failed');
+    // And it completes once settling works again.
+    expect((await get(`/2026Q4/settlement/allocations/${created.json().id}`)).json().state).toBe('COMPLETED');
+  });
+
+  it('answers a read even when the log sink fails while reporting a failed finish', async () => {
+    const created = await allocate('BYOPSP_test-client_K2', 100);
+    const engine = context.engine as unknown as { creditBalance: (...args: unknown[]) => Promise<unknown> };
+    const real = engine.creditBalance.bind(context.engine);
+    engine.creditBalance = async () => {
+      throw new Error('simulated settlement failure');
+    };
+    await post('/2026Q4/simulation/settlement/funds', { amount: 100, currency: 'USD', paymentReference: 'BYOPSP_test-client_K2' });
+    sinkThrows = true;
+    const read = await get(`/2026Q4/settlement/allocations/${created.json().id}`);
+    sinkThrows = false;
+    engine.creditBalance = real;
+    expect(read.statusCode).toBe(200);
+    expect(read.json().state).toBe('MATCHING_FUNDS');
+  });
+
+  it('moves on an allocation left NEW by a crash right after it was stored', async () => {
+    const engine = context.engine as unknown as { recordEvent: (...args: { data?: { newState?: string } }[]) => Promise<unknown> };
+    const real = engine.recordEvent.bind(context.engine);
+    let armed = true;
+    engine.recordEvent = async (...args) => {
+      if (armed && args[0]?.data?.newState === 'MATCHING_FUNDS') {
+        armed = false;
+        throw new Error('simulated crash after the allocation was stored');
+      }
+      return real(...args);
+    };
+    const created = await allocate('BYOPSP_test-client_H8', 100);
+    engine.recordEvent = real;
+    expect(created.statusCode).toBeGreaterThanOrEqual(500);
+    const stored = (await context.storage.providerState.listByPrefix('wise', 'allocation:'))
+      .map((row) => JSON.parse(row.value) as { id: string; paymentReference: string; state: string })
+      .find((row) => row.paymentReference === 'BYOPSP_test-client_H8')!;
+    expect(stored.state).toBe('NEW');
+    await post('/2026Q4/simulation/settlement/funds', { amount: 100, currency: 'USD', paymentReference: 'BYOPSP_test-client_H8' });
+    expect((await get(`/2026Q4/settlement/allocations/${stored.id}`)).json().state).toBe('COMPLETED');
+  });
+
+  it('does not complete a MATCHED allocation whose intents were never settled (older paybox)', async () => {
+    const created = await allocate('BYOPSP_test-client_I9', 100);
+    const id = created.json().id as string;
+    const key = `allocation:${id}`;
+    const row = JSON.parse((await context.storage.providerState.get('wise', key))!) as Record<string, unknown>;
+    await context.storage.providerState.put('wise', key, JSON.stringify({ ...row, state: 'MATCHED' }), new Date(0).toISOString());
+    const before = await context.engine.getBalance('wise', 'USD');
+    expect((await get(`/2026Q4/settlement/allocations/${id}`)).json().state).toBe('MATCHED');
+    expect(await context.engine.getBalance('wise', 'USD')).toBe(before);
+  });
+
+  it('refuses an amount smaller than the currency allows before storing anything', async () => {
+    const created = await allocate('BYOPSP_test-client_J1', 0.001);
+    expect(created.statusCode).toBe(400);
+    const stored = (await context.storage.providerState.listByPrefix('wise', 'allocation:')).filter(
+      (row) => (JSON.parse(row.value) as { paymentReference: string }).paymentReference === 'BYOPSP_test-client_J1',
+    );
+    expect(stored).toHaveLength(0);
+    const funds = await post('/2026Q4/simulation/settlement/funds', { amount: 0.001, currency: 'USD', paymentReference: 'BYOPSP_test-client_J1' });
+    expect(funds.statusCode).toBe(400);
+    expect(await context.storage.providerState.get('wise', 'settlement-funds:BYOPSP_test-client_J1')).toBeNull();
   });
 
   it('marks an allocation MISMATCHED when the funds disagree', async () => {

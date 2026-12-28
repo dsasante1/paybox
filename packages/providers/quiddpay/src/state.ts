@@ -134,6 +134,12 @@ export interface StoredBatch {
   items: StoredBatchItem[];
   /** Payout transfer ids, in item order, once submitted. */
   payoutIds: string[];
+  /**
+   * Set when a submission starts paying, before the first payout. A batch
+   * with it set reads `draft` but can no longer change; submitting it again
+   * finishes what a submission cut short (a crash part-way) started.
+   */
+  submitting?: boolean;
   replacedBatchId: string | null;
   cancelReason: string;
   /** The last quote issued for this version. */

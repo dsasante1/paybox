@@ -215,6 +215,16 @@ describe('finalizing', () => {
     expect(open.number).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
   });
 
+  it("refuses a new line on a finalized invoice with Stripe's invoice_not_editable", async () => {
+    const cus = await customerWithCard();
+    const invoice = (await post('/stripe/v1/invoices', { customer: cus.id })).json();
+    await post('/stripe/v1/invoiceitems', { customer: cus.id, invoice: invoice.id, amount: 3_000, currency: 'usd' });
+    await post(`/stripe/v1/invoices/${invoice.id}/finalize`);
+    const refused = await post('/stripe/v1/invoiceitems', { customer: cus.id, invoice: invoice.id, amount: 500, currency: 'usd' });
+    expect(refused.statusCode).toBe(400);
+    expect(refused.json().error.code).toBe('invoice_not_editable');
+  });
+
   it('sweeps in items that were left pending', async () => {
     const cus = await customerWithCard();
     // No `invoice`, so this item waits for whichever invoice is finalized next.

@@ -65,6 +65,12 @@ export const IMPORT_TEMPLATES = {
 export interface BatchDeps {
   engine: PaymentEngine;
   state: QuiddpayState;
+  /**
+   * Run `fn` in one storage transaction, with a state bound to it. For a
+   * change that writes more than one record (an import accepted into a batch
+   * or recipients, a batch replaced), so a crash cannot leave half of it.
+   */
+  inTransaction: <T>(fn: (state: QuiddpayState) => Promise<T>) => Promise<T>;
   clock: Clock;
   ids: IdFactory;
   api: string;
@@ -176,6 +182,13 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
   }
 
   function assertDraft(batch: StoredBatch): void {
+    if (batch.state === 'draft' && batch.submitting) {
+      throw fail(
+        'invalid_state_transition',
+        'MANUAL_PAYOUT_CONFLICT',
+        'The batch is being submitted and can no longer change. Submit it again to finish, or cancel it.',
+      );
+    }
     if (batch.state !== 'draft') {
       throw fail(
         'invalid_state_transition',
@@ -317,8 +330,8 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
     };
   }
 
-  async function assertNewBatchReference(clientReference: string): Promise<void> {
-    if ((await state.batches.all()).some((batch) => batch.clientReference === clientReference)) {
+  async function assertNewBatchReference(clientReference: string, st: QuiddpayState = state): Promise<void> {
+    if ((await st.batches.all()).some((batch) => batch.clientReference === clientReference)) {
       throw fail(
         'duplicate_reference',
         'REFERENCE_CONFLICT',
@@ -327,14 +340,17 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
     }
   }
 
-  async function newBatch(input: {
-    clientReference: string;
-    name: string;
-    walletId: string | null;
-    items: StoredBatchItem[];
-    replacedBatchId: string | null;
-  }): Promise<StoredBatch> {
-    await assertNewBatchReference(input.clientReference);
+  async function newBatch(
+    input: {
+      clientReference: string;
+      name: string;
+      walletId: string | null;
+      items: StoredBatchItem[];
+      replacedBatchId: string | null;
+    },
+    st: QuiddpayState = state,
+  ): Promise<StoredBatch> {
+    await assertNewBatchReference(input.clientReference, st);
     const batch: StoredBatch = {
       id: optionUuid(`batch:${ids.token(16)}`),
       clientReference: input.clientReference,
@@ -349,8 +365,32 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
       quote: null,
       createdAt: clock.nowISO(),
     };
-    await state.batches.put(batch);
+    await st.batches.put(batch);
     return batch;
+  }
+
+  /**
+   * The draft batch an accepted payout import becomes is named after the
+   * import: `import-<client_reference>` while that fits Quid's 80 characters.
+   * A longer reference is shortened with a hash of the whole of it, so two
+   * references that differ only near the end cannot collapse into one name;
+   * and if a batch someone created already holds the name, the import's own
+   * id is used, which nothing else can hold. Either way the accept succeeds.
+   */
+  async function importBatchReference(found: StoredImport, st: QuiddpayState): Promise<string> {
+    const plain = `import-${found.clientReference}`;
+    const name =
+      plain.length <= 80
+        ? plain
+        : `${plain.slice(0, 71)}-${createHash('sha256').update(found.clientReference).digest('hex').slice(0, 8)}`;
+    const taken = new Set((await st.batches.all()).map((batch) => batch.clientReference));
+    if (!taken.has(name)) return name;
+    // The import id is unique, but public: a batch could be named after it on
+    // purpose. Then a counter, until a name is free.
+    const fallback = `import-${found.id}`;
+    let candidate = fallback;
+    for (let n = 2; taken.has(candidate); n += 1) candidate = `${fallback}-${n}`;
+    return candidate;
   }
 
   /* ------------------------------- batches ------------------------------- */
@@ -444,13 +484,28 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
       requireIdempotencyKey(request);
       const body = batchSubmitSchema.parse(request.body ?? {});
       const batch = await loadBatch(request.params.batchId);
-      assertDraft(batch);
+      // A submission cut short (a crash part-way through its payouts) is
+      // finished by submitting again: the checks already passed and some
+      // money has moved, so only the payouts not yet made are made.
+      const resuming = batch.state === 'draft' && batch.submitting === true;
+      if (!resuming) assertDraft(batch);
       assertVersion(batch, body.expected_version);
+      // This batch's own payouts, by reference: on a resumed submission they
+      // are not a reference conflict, they are the work already done.
+      const ours = new Map(
+        (await deps.listPayouts())
+          .filter((row) => row.metadata.batch_id === batch.id)
+          .map((row) => [String(row.metadata.client_reference), row] as const),
+      );
 
       if (batch.items.length === 0) {
         throw fail('validation_failed', 'INVALID_ARGUMENT', 'An empty batch cannot be submitted.');
       }
-      const used = new Set((await deps.listPayouts()).map((row) => row.metadata.client_reference));
+      const used = new Set(
+        (await deps.listPayouts())
+          .filter((row) => row.metadata.batch_id !== batch.id)
+          .map((row) => row.metadata.client_reference),
+      );
       const recipients: StoredRecipient[] = [];
       for (const item of batch.items) {
         if (!item.recipientId || item.amountMinor <= 0) {
@@ -468,7 +523,9 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
           );
         }
         const recipient = await deps.loadRecipient(item.recipientId);
-        if (recipient.status === 'inactive') {
+        // Already paid by this batch: whatever happened to the recipient since
+        // does not undo that payout.
+        if (recipient.status === 'inactive' && !ours.has(item.clientReference)) {
           throw fail(
             'invalid_state_transition',
             'RECIPIENT_UNAVAILABLE',
@@ -479,7 +536,7 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
       }
 
       const currentHash = await termsHash(batch);
-      if (body.expected_quote_hash !== undefined) {
+      if (!resuming && body.expected_quote_hash !== undefined) {
         if (!batch.quote || batch.quote.hash !== body.expected_quote_hash || body.expected_quote_hash !== currentHash) {
           throw fail(
             'validation_failed',
@@ -492,7 +549,7 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
         }
       }
       const sums = await totals(batch);
-      if (body.max_total_debit_minor !== undefined && sums.total_debit_minor > body.max_total_debit_minor) {
+      if (!resuming && body.max_total_debit_minor !== undefined && sums.total_debit_minor > body.max_total_debit_minor) {
         throw fail(
           'validation_failed',
           'FEE_LIMIT_EXCEEDED',
@@ -500,7 +557,7 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
         );
       }
       const available = await deps.engine.getBalance('quiddpay', deps.currency);
-      if (sums.total_debit_minor > available) {
+      if (!resuming && sums.total_debit_minor > available) {
         throw fail(
           'insufficient_funds',
           'INSUFFICIENT_FUNDS',
@@ -508,8 +565,21 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
         );
       }
 
+      // Marked before the first payout, so a crash part-way leaves a batch
+      // that can be finished and cannot be edited, cancelled or replaced
+      // (a replacement could pay the same recipients again).
+      if (!resuming) await state.batches.put({ ...batch, submitting: true });
       const payoutIds: string[] = [];
       for (const [index, item] of batch.items.entries()) {
+        const already = ours.get(item.clientReference);
+        if (already) {
+          // Made before the cut; a payout left `pending` between its two
+          // commits is paid now, as a Test payout always is.
+          const settled =
+            already.status === 'pending' ? await deps.engine.transitionTransfer(already.id, 'successful') : already;
+          payoutIds.push(settled.id);
+          continue;
+        }
         const paid = await deps.issuePayout({
           recipient: recipients[index] as StoredRecipient,
           amountMinor: item.amountMinor,
@@ -523,7 +593,8 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
         payoutIds.push(paid.id);
       }
       // "Test batches finish as simulated paid payouts."
-      const done: StoredBatch = { ...batch, state: 'completed', payoutIds };
+      const { submitting: _submitting, ...rest } = batch;
+      const done: StoredBatch = { ...rest, state: 'completed', payoutIds };
       await state.batches.put(done);
       return reply.send(await batchBody(done));
     }),
@@ -537,8 +608,33 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
       const body = batchCancelSchema.parse(request.body ?? {});
       const batch = await loadBatch(request.params.batchId);
       if (batch.state === 'cancelled') return reply.send(await batchBody(batch));
-      assertDraft(batch);
       assertVersion(batch, body.expected_version);
+      if (batch.state === 'draft' && batch.submitting) {
+        // A submission cut short whose remaining items can no longer be paid
+        // (a reference since used elsewhere, a recipient archived) would
+        // otherwise be stuck for good. Cancelling closes it: what was already
+        // paid stays paid and stays listed on the batch (a payout left pending
+        // between its two commits is paid, as a Test payout always is), and
+        // the rest is not paid.
+        const made = new Map(
+          (await deps.listPayouts())
+            .filter((row) => row.metadata.batch_id === batch.id)
+            .map((row) => [String(row.metadata.client_reference), row] as const),
+        );
+        // In item order, as a completed batch lists them.
+        const payoutIds: string[] = [];
+        for (const item of batch.items) {
+          const row = made.get(item.clientReference);
+          if (!row) continue;
+          const settled = row.status === 'pending' ? await deps.engine.transitionTransfer(row.id, 'successful') : row;
+          payoutIds.push(settled.id);
+        }
+        const { submitting: _submitting, ...rest } = batch;
+        const closed: StoredBatch = { ...rest, state: 'cancelled', cancelReason: body.reason ?? '', payoutIds };
+        await state.batches.put(closed);
+        return reply.send(await batchBody(closed));
+      }
+      assertDraft(batch);
       const cancelled: StoredBatch = { ...batch, state: 'cancelled', cancelReason: body.reason ?? '' };
       await state.batches.put(cancelled);
       return reply.send(await batchBody(cancelled));
@@ -558,14 +654,22 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
       const batch = await loadBatch(request.params.batchId);
       assertDraft(batch);
       assertVersion(batch, body.expected_version);
-      const replacement = await newBatch({
-        clientReference: body.client_reference,
-        name: (body.name ?? batch.name).trim(),
-        walletId: body.wallet_id !== undefined ? body.wallet_id : batch.walletId,
-        items: toItems(body.items),
-        replacedBatchId: batch.id,
+      // The new batch and the old one marked replaced commit together: a
+      // crash between them would leave two drafts that could both be paid.
+      const replacement = await deps.inTransaction(async (st) => {
+        const created = await newBatch(
+          {
+            clientReference: body.client_reference,
+            name: (body.name ?? batch.name).trim(),
+            walletId: body.wallet_id !== undefined ? body.wallet_id : batch.walletId,
+            items: toItems(body.items),
+            replacedBatchId: batch.id,
+          },
+          st,
+        );
+        await st.batches.put({ ...batch, state: 'replaced' });
+        return created;
       });
-      await state.batches.put({ ...batch, state: 'replaced' });
       return reply.send(await batchBody(replacement));
     }),
   );
@@ -935,62 +1039,72 @@ export function registerPayoutBatches(fastify: FastifyInstance, deps: BatchDeps)
         );
       }
       const rows = found.rows.filter((row) => found.selectedRows.includes(row.row));
-      let result: Record<string, unknown>;
-      if (found.kind === 'recipient') {
-        const groups = await deps.activeGroups();
-        const created: string[] = [];
-        for (const row of rows) {
-          const type = (row.values.account_type || 'bank') as 'bank' | 'momo';
-          const described = describeRecipient({
-            accountType: type,
-            ...(type === 'bank' ? { bankId: row.values.bank_id ?? '' } : { network: row.values.network ?? '' }),
-          });
-          const group = groups.find((item) => item.name.toLowerCase() === row.values.group?.toLowerCase());
-          const recipient: StoredRecipient = {
-            id: `rcp_${ids.token(24)}`,
-            accountType: type,
-            accountName: row.values.account_name ?? '',
-            accountNumber: type === 'bank' ? (row.values.account_number ?? '') : '',
-            bankId: type === 'bank' ? (row.values.bank_id ?? '') : '',
-            bankName: described.bankName,
-            phone: type === 'momo' ? normalisePhone(row.values.phone ?? '') : '',
-            network: type === 'momo' ? (row.values.network ?? '') : '',
-            networkName: described.networkName,
-            environment: ENVIRONMENT,
-            verified: false,
-            verificationStatus: 'pending_verification',
-            status: 'pending_verification',
-            version: 1,
-            rejectionReason: '',
-            channelId: type === 'momo' ? 'ch_momo_ghs' : 'ch_bank_ghs',
-            customerId: '',
-            category: row.values.category || 'other',
-            groupIds: group ? [group.id] : [],
-            ...(row.values.recipient_reference ? { recipientReference: row.values.recipient_reference } : {}),
-            createdAt: clock.nowISO(),
-          };
-          await state.recipients.put(recipient);
-          created.push(recipient.id);
+      // Read outside the transaction: it goes through the outer storage.
+      const groups = found.kind === 'recipient' ? await deps.activeGroups() : [];
+      // Everything the accept creates, and the import marked accepted, commit
+      // together: a crash part-way cannot leave recipients created twice on a
+      // re-accept, or a batch with its import still `previewed`.
+      const accepted = await deps.inTransaction(async (st) => {
+        let result: Record<string, unknown>;
+        if (found.kind === 'recipient') {
+          const created: string[] = [];
+          for (const row of rows) {
+            const type = (row.values.account_type || 'bank') as 'bank' | 'momo';
+            const described = describeRecipient({
+              accountType: type,
+              ...(type === 'bank' ? { bankId: row.values.bank_id ?? '' } : { network: row.values.network ?? '' }),
+            });
+            const group = groups.find((item) => item.name.toLowerCase() === row.values.group?.toLowerCase());
+            const recipient: StoredRecipient = {
+              id: `rcp_${ids.token(24)}`,
+              accountType: type,
+              accountName: row.values.account_name ?? '',
+              accountNumber: type === 'bank' ? (row.values.account_number ?? '') : '',
+              bankId: type === 'bank' ? (row.values.bank_id ?? '') : '',
+              bankName: described.bankName,
+              phone: type === 'momo' ? normalisePhone(row.values.phone ?? '') : '',
+              network: type === 'momo' ? (row.values.network ?? '') : '',
+              networkName: described.networkName,
+              environment: ENVIRONMENT,
+              verified: false,
+              verificationStatus: 'pending_verification',
+              status: 'pending_verification',
+              version: 1,
+              rejectionReason: '',
+              channelId: type === 'momo' ? 'ch_momo_ghs' : 'ch_bank_ghs',
+              customerId: '',
+              category: row.values.category || 'other',
+              groupIds: group ? [group.id] : [],
+              ...(row.values.recipient_reference ? { recipientReference: row.values.recipient_reference } : {}),
+              createdAt: clock.nowISO(),
+            };
+            await st.recipients.put(recipient);
+            created.push(recipient.id);
+          }
+          result = { recipient_ids: created };
+        } else {
+          const batch = await newBatch(
+            {
+              clientReference: await importBatchReference(found, st),
+              name: `Import ${found.clientReference}`.slice(0, 80),
+              walletId: null,
+              items: rows.map((row) => ({
+                clientReference: row.clientReference,
+                recipientId: row.values.recipient_id ?? null,
+                amountMinor: Number(row.values.amount_minor),
+                currency: deps.currency,
+                notes: row.values.notes ?? '',
+              })),
+              replacedBatchId: null,
+            },
+            st,
+          );
+          result = { batch_id: batch.id };
         }
-        result = { recipient_ids: created };
-      } else {
-        const batch = await newBatch({
-          clientReference: `import-${found.clientReference}`.slice(0, 80),
-          name: `Import ${found.clientReference}`.slice(0, 80),
-          walletId: null,
-          items: rows.map((row) => ({
-            clientReference: row.clientReference,
-            recipientId: row.values.recipient_id ?? null,
-            amountMinor: Number(row.values.amount_minor),
-            currency: deps.currency,
-            notes: row.values.notes ?? '',
-          })),
-          replacedBatchId: null,
-        });
-        result = { batch_id: batch.id };
-      }
-      const accepted: StoredImport = { ...found, state: 'accepted', result };
-      await state.imports.put(accepted);
+        const done: StoredImport = { ...found, state: 'accepted', result };
+        await st.imports.put(done);
+        return done;
+      });
       return reply.send(importBody(accepted));
     }),
   );

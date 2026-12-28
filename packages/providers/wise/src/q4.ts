@@ -3,7 +3,7 @@ import { Readable } from 'node:stream';
 import { deflateRawSync } from 'node:zlib';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { PaymentEngine, Storage } from '@paybox/core';
-import { PayboxError, type Clock, type IdFactory, type Subaccount, type Transfer } from '@paybox/shared';
+import { PayboxError, minorUnitExponent, type Clock, type IdFactory, type Subaccount, type Transfer } from '@paybox/shared';
 import { derivedUuid, numericId, resolveNumeric } from './ids.js';
 import { settlementLock, withLock } from './locks.js';
 import { toMajor, toMinor } from './money.js';
@@ -49,6 +49,8 @@ export interface Q4Deps {
   authenticate: (request: FastifyRequest) => void;
   profiles: () => Promise<Subaccount[]>;
   transfers: () => Promise<Transfer[]>;
+  /** paybox's own log (stdout by default, `/api/logs`, the dashboard). Fastify's logger is off. */
+  warn?: (event: string, meta?: Record<string, unknown>) => void;
 }
 
 const sha256 = (value: Buffer | string) => createHash('sha256').update(value).digest('hex');
@@ -576,7 +578,12 @@ export function registerQ4Routes(fastify: FastifyInstance, deps: Q4Deps): void {
   }
 
   /** Move an allocation and tell `allocations#state-changed` subscribers. */
-  async function moveAllocation(allocation: StoredAllocation, next: AllocationState): Promise<StoredAllocation> {
+  async function moveAllocation(
+    allocation: StoredAllocation,
+    next: AllocationState,
+    /** Writes that must commit with the move (opt-in), through its `tx`. */
+    alsoApply?: (tx: Storage) => Promise<void>,
+  ): Promise<StoredAllocation> {
     const moved: StoredAllocation = { ...allocation, state: next, updatedAt: clock.nowISO() };
     await engine.recordEvent({
       provider: PROVIDER,
@@ -595,6 +602,7 @@ export function registerQ4Routes(fastify: FastifyInstance, deps: Q4Deps): void {
       // Written inside the event's own transaction, through its handle: the
       // outer storage would wait on the transaction the engine already holds.
       apply: async (tx) => {
+        await alsoApply?.(tx);
         await tx.providerState.put(PROVIDER, allocationKey(moved.id), JSON.stringify(moved), clock.nowISO());
       },
     });
@@ -609,6 +617,17 @@ export function registerQ4Routes(fastify: FastifyInstance, deps: Q4Deps): void {
    * currency, not one per profile (docs/wise.md).
    */
   async function evaluate(allocation: StoredAllocation): Promise<StoredAllocation> {
+    // Matched and settled, but stopped before COMPLETED (a crash between the
+    // two moves): the money has moved, so only the last move is left. A
+    // MATCHED row whose intents are not all SETTLED was written by an older
+    // paybox that could stop part-way through the money; which part moved
+    // cannot be told from here, so it is left as it is, visible, rather than
+    // completed unsettled or settled twice.
+    if (allocation.state === 'MATCHED') {
+      return allocation.intents.every((intent) => intent.state === 'SETTLED')
+        ? moveAllocation(allocation, 'COMPLETED')
+        : allocation;
+    }
     const funds = await getJson<{ amount: number; currency: string }>(fundsKey(allocation.paymentReference));
     let current = allocation;
     if (!funds) {
@@ -620,25 +639,32 @@ export function registerQ4Routes(fastify: FastifyInstance, deps: Q4Deps): void {
       toMinor(funds.amount, funds.currency) === toMinor(current.expectedTotalAmount, current.currency);
     if (!matches) return current.state === 'MISMATCHED' ? current : moveAllocation(current, 'MISMATCHED');
 
-    current = await moveAllocation(current, 'MATCHED');
-    for (const intent of current.intents) {
-      const amount = toMinor(intent.targetAmount, intent.targetCurrency);
-      if (amount <= 0) continue;
-      const input = {
-        provider: PROVIDER,
-        currency: intent.targetCurrency,
-        amount,
-        reason: `wise.settlement.${intent.allocationType.toLowerCase()}`,
-      };
-      if (intent.allocationType === 'CREDIT') await engine.creditBalance(input);
-      else await engine.debitBalance(input);
-    }
+    // MATCHED, every intent's money and the intents' SETTLED state commit as
+    // one: a crash can no longer leave half a settlement applied. What can
+    // still be cut short is the COMPLETED move after it, which the next
+    // evaluation finishes (above) without moving any money again.
     const now = clock.nowISO();
-    current = {
+    const settled: StoredAllocation = {
       ...current,
       intents: current.intents.map((intent) => ({ ...intent, state: 'SETTLED' as const, updatedAt: now })),
     };
-    await putJson(allocationKey(current.id), current);
+    current = await moveAllocation(settled, 'MATCHED', async (tx) => {
+      for (const intent of settled.intents) {
+        // A zero row (a fee of 0, or an amount that rounds to nothing) moves
+        // no money. It is skipped before conversion: toMinor refuses zero, and
+        // refusing here would roll the whole settlement back, every time.
+        const amount = Math.round(intent.targetAmount * 10 ** minorUnitExponent(intent.targetCurrency));
+        if (!(amount > 0)) continue;
+        const input = {
+          provider: PROVIDER,
+          currency: intent.targetCurrency,
+          amount,
+          reason: `wise.settlement.${intent.allocationType.toLowerCase()}`,
+        };
+        if (intent.allocationType === 'CREDIT') await engine.creditBalance(input, tx);
+        else await engine.debitBalance(input, tx);
+      }
+    });
     return moveAllocation(current, 'COMPLETED');
   }
 
@@ -685,6 +711,11 @@ export function registerQ4Routes(fastify: FastifyInstance, deps: Q4Deps): void {
     if (!reference) throw invalid('paymentReference is required.', 'paymentReference');
     if (!Number.isFinite(expected) || expected <= 0) throw invalid('expectedTotalAmount must be positive.', 'expectedTotalAmount');
     if (!/^[A-Z]{3}$/.test(currency)) throw invalid('currency must be an ISO 4217 code.', 'currency');
+    // Refused before anything is stored: an amount that rounds to no minor
+    // unit could never be matched, and the allocation would be stuck.
+    if (!(Math.round(expected * 10 ** minorUnitExponent(currency)) > 0)) {
+      throw invalid('expectedTotalAmount is smaller than the currency allows.', 'expectedTotalAmount');
+    }
     // The duplicate check, the write and the first evaluation run under the
     // reference's lock, as funds arriving on it do: otherwise two creates
     // both pass the check, or a create and an arrival both settle one match.
@@ -753,7 +784,37 @@ export function registerQ4Routes(fastify: FastifyInstance, deps: Q4Deps): void {
   async function loadAllocation(id: string): Promise<StoredAllocation> {
     const found = await getJson<StoredAllocation>(allocationKey(id));
     if (!found) throw notFound(`No settlement allocation "${id}".`);
-    return found;
+    // A settlement cut short is finished by whoever reads it next, so it
+    // never sits half-done for good: MATCHED (settled, not yet COMPLETED),
+    // or MATCHING_FUNDS after a settlement that rolled back with its funds
+    // already here. Only the GET routes call this, and they hold no lock, so
+    // taking the reference's lock is safe.
+    const unfinished = (allocation: StoredAllocation) =>
+      allocation.state === 'NEW' || allocation.state === 'MATCHED' || allocation.state === 'MATCHING_FUNDS';
+    if (!unfinished(found)) return found;
+    return withLock(settlementLock(found.paymentReference), async () => {
+      const current = await getJson<StoredAllocation>(allocationKey(id));
+      if (!current || !unfinished(current)) return current ?? found;
+      // A read never fails because finishing the allocation did: the
+      // allocation is returned as it is stored, and the next read or funds
+      // arrival tries again.
+      try {
+        return await evaluate(current);
+      } catch (error) {
+        // Logged, not hidden: the allocation stays as stored and visible, and
+        // the operator can see why it did not move.
+        // A log sink that fails must not turn the read into an error.
+        try {
+          deps.warn?.('wise.allocation.finish_failed', {
+            allocation: id,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        } catch {
+          // The read answers regardless; there is nowhere left to report it.
+        }
+        return (await getJson<StoredAllocation>(allocationKey(id))) ?? current;
+      }
+    });
   }
 
   fastify.get<{
@@ -803,6 +864,9 @@ export function registerQ4Routes(fastify: FastifyInstance, deps: Q4Deps): void {
       const reference = typeof body.paymentReference === 'string' ? body.paymentReference : '';
       if (!Number.isFinite(amount) || amount <= 0) throw invalid('amount must be positive.', 'amount');
       if (!/^[A-Z]{3}$/.test(currency)) throw invalid('currency must be an ISO 4217 code.', 'currency');
+      if (!(Math.round(amount * 10 ** minorUnitExponent(currency)) > 0)) {
+        throw invalid('amount is smaller than the currency allows.', 'amount');
+      }
       // "Must start with 'BYOPSP_'."
       if (!reference.startsWith('BYOPSP_')) throw invalid("paymentReference must start with 'BYOPSP_'.", 'paymentReference');
 
@@ -831,7 +895,13 @@ export function registerQ4Routes(fastify: FastifyInstance, deps: Q4Deps): void {
         });
         for (const row of await storage.providerState.listByPrefix(PROVIDER, 'allocation:')) {
           const allocation = JSON.parse(row.value) as StoredAllocation;
-          if (allocation.paymentReference === reference && (allocation.state === 'MATCHING_FUNDS' || allocation.state === 'MISMATCHED')) {
+          if (
+          allocation.paymentReference === reference &&
+          (allocation.state === 'NEW' ||
+            allocation.state === 'MATCHING_FUNDS' ||
+            allocation.state === 'MISMATCHED' ||
+            allocation.state === 'MATCHED')
+        ) {
             await evaluate(allocation);
           }
         }
